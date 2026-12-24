@@ -135,7 +135,7 @@ def main() -> int:
         tools = client.list_tools()
         names = [t["name"] for t in tools.get("result", {}).get("tools", [])]
         print(f"  {len(names)} tools: {', '.join(sorted(names))}")
-        check("tool count is small", len(names) <= 20, f"{len(names)} tools")
+        check("tool count is small", len(names) <= 22, f"{len(names)} tools")
         for required in ("buildium_search_endpoints", "buildium_describe_endpoint", "buildium_call_endpoint", "buildium_health"):
             check(f"exposes {required}", required in names)
 

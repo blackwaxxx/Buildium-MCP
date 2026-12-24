@@ -389,6 +389,9 @@ def _phones(rows: list[Any], where: str, missing: list[str]) -> dict[str, Any]:
     return out
 
 
+_EMPTY = (None, "", [], {})
+
+
 def _settle(wanted: Any, now: Any) -> Any:
     """`wanted`, saying null only where there is something to clear.
 
@@ -401,12 +404,12 @@ def _settle(wanted: Any, now: Any) -> Any:
     out = {}
     for name, value in wanted.items():
         current = now.get(name)
-        if value is None and current in (None, "", [], {}):
+        if value is None and current in _EMPTY:
             continue
         out[name] = _settle(value, current)
     # What the record did not have, and has now.
     for name, current in now.items():
-        if name not in wanted and current not in (None, "", [], {}):
+        if name not in wanted and current not in _EMPTY:
             out[name] = None
     return out
 
@@ -431,7 +434,10 @@ def differences(a: Any, b: Any, where: str = "") -> list[tuple[str, Any, Any]]:
     if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
         return [d for i, (x, y) in enumerate(zip(a, b))
                 for d in differences(x, y, f"{where}[{i}]")]
-    return [] if a == b else [(where or "the record", a, b)]
+    # Buildium shows an empty field now as null, now as an empty list or text.
+    if a == b or (a in _EMPTY and b in _EMPTY):
+        return []
+    return [(where or "the record", a, b)]
 
 
 # ---------------------------------------------------------------------------

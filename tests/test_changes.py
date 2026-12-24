@@ -622,3 +622,10 @@ async def test_a_number_shown_as_text_goes_back_as_a_number(start, shown, sent):
     made = await edit("/v1/creditcardaccounts/3", body={"Name": "New"})
     await server.undo_change(made["change"]["id"], confirm=True)
     assert json.loads(fake.sent("PUT")[-1].content).get("PaymentDueDay") == sent
+
+
+def test_empty_is_empty_however_buildium_writes_it():
+    from buildium_mcp.changes import differences
+    assert differences({"a": None, "b": []}, {"a": "", "c": {}}) == []
+    assert differences({"a": 0}, {"a": None}) == [("a", 0, None)]
+    assert differences({"a": False}, {"a": None}) == [("a", False, None)]

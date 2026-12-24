@@ -24,6 +24,8 @@ created-records.log
 test-artifacts.log
 sandbox-snapshot.json
 coverage-raw.json
+sandbox-state/
+sandbox-state-files/
 
 # Session handover notes. Working documents, not documentation — an earlier
 # version of this project shipped one into a public repo by accident.
