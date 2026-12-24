@@ -415,8 +415,8 @@ class BuildiumClient:
             elif offset >= total:
                 break
             elif not page:
-                problem = (f"Buildium says there are {total} records, but only "
-                           f"{offset} arrived.")
+                problem = (f"Buildium says there are {total} records, but they ran out "
+                           f"after {offset}.")
                 break
             if len(records) >= max_records:
                 # If no total says whether that truncated anything, one more
@@ -430,13 +430,6 @@ class BuildiumClient:
                 break
 
         return Scan(records, stopped=problem, changed=changed, start=start, total=known)
-
-    async def get_all_pages(
-        self, path: str, query: dict[str, Any] | None = None, **options: Any,
-    ) -> tuple[list[Any], bool]:
-        """scan(), as (records, incomplete)."""
-        result = await self.scan(path, query, **options)
-        return result.records, not result.complete
 
     # -- files: Buildium's two-step signed-URL flow ------------------------
     #

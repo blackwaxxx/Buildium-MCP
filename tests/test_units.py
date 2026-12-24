@@ -898,9 +898,14 @@ def _paging_client(tmp_path, total):
     return client, transport
 
 
+async def _all_pages(client, path, **options):
+    scan = await client.scan(path, **options)
+    return scan.records, not scan.complete
+
+
 async def test_auto_paginate_follows_to_completion(tmp_path):
     client, transport = _paging_client(tmp_path, 250)
-    records, truncated = await client.get_all_pages("/v1/leases", page_size=100)
+    records, truncated = await _all_pages(client, "/v1/leases", page_size=100)
     assert len(records) == 250
     assert truncated is False
     assert [r["Id"] for r in records] == list(range(250))
@@ -912,7 +917,7 @@ async def test_auto_paginate_costs_one_extra_request_on_exact_multiple(tmp_path)
     exact multiple of the page size needs one more request to confirm. Stopping
     early instead would silently under-count."""
     client, transport = _paging_client(tmp_path, 200)
-    records, truncated = await client.get_all_pages("/v1/leases", page_size=100)
+    records, truncated = await _all_pages(client, "/v1/leases", page_size=100)
     assert len(records) == 200 and truncated is False
     assert transport.requests == [(100, 0), (100, 100), (100, 200)]
     await client.aclose()
@@ -920,8 +925,8 @@ async def test_auto_paginate_costs_one_extra_request_on_exact_multiple(tmp_path)
 
 async def test_auto_paginate_reports_truncation_honestly(tmp_path):
     client, _ = _paging_client(tmp_path, 500)
-    records, truncated = await client.get_all_pages(
-        "/v1/leases", page_size=50, max_records=120
+    records, truncated = await _all_pages(
+        client, "/v1/leases", page_size=50, max_records=120
     )
     assert len(records) == 120
     assert truncated is True, "a partial answer must say so"
@@ -931,8 +936,8 @@ async def test_auto_paginate_reports_truncation_honestly(tmp_path):
 async def test_auto_paginate_does_not_claim_truncation_at_an_exact_cap(tmp_path):
     """Exactly max_records available is complete, not truncated."""
     client, _ = _paging_client(tmp_path, 100)
-    records, truncated = await client.get_all_pages(
-        "/v1/leases", page_size=50, max_records=100
+    records, truncated = await _all_pages(
+        client, "/v1/leases", page_size=50, max_records=100
     )
     assert len(records) == 100 and truncated is False
     await client.aclose()
@@ -940,7 +945,7 @@ async def test_auto_paginate_does_not_claim_truncation_at_an_exact_cap(tmp_path)
 
 async def test_auto_paginate_handles_an_empty_collection(tmp_path):
     client, _ = _paging_client(tmp_path, 0)
-    records, truncated = await client.get_all_pages("/v1/leases")
+    records, truncated = await _all_pages(client, "/v1/leases")
     assert records == [] and truncated is False
     await client.aclose()
 
@@ -2141,10 +2146,10 @@ async def test_roster_limit_is_a_page_size_clamped_to_buildiums_maximum(roster_r
     assert transport.tenant_pages()[0]["limit"] == "1000"
 
 
-async def test_get_all_pages_can_compact_records_as_they_arrive(tmp_path):
+async def test_a_scan_can_compact_records_as_they_arrive(tmp_path):
     client, _ = _paging_client(tmp_path, 250)
-    records, truncated = await client.get_all_pages(
-        "/v1/leases", page_size=100, keep=lambda r: r["Id"]
+    records, truncated = await _all_pages(
+        client, "/v1/leases", page_size=100, keep=lambda r: r["Id"]
     )
     assert records == list(range(250)) and truncated is False
     await client.aclose()

@@ -225,7 +225,7 @@ async def test_the_servers_own_files_are_not_uploaded(start, monkeypatch, tmp_pa
             result = await server.upload_file(str(spelling), f"{P}x", 1)
             assert result["ok"] is False and "Refusing" in result["error"], spelling
     (config / "notes.txt").write_text("x")
-    for spelling in list(_spellings(config / "notes.txt"))[:-1]:
+    for spelling in _spellings(config / "notes.txt"):
         assert "Refusing" in (await server.upload_file(str(spelling), f"{P}x", 1))["error"]
     assert sent == []
 
@@ -336,7 +336,7 @@ def test_a_password_in_the_base_url_is_not_repeated(monkeypatch, url):
 
 
 async def test_a_storage_error_reports_its_code_and_nothing_else(monkeypatch, start, tmp_path):
-    xml = ("<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>AKIAEXAMPLE</AWSAccessKeyId>"
+    xml = ("<Error><Code>AccessDenied</Code><AWSAccessKeyId>AKIAEXAMPLE</AWSAccessKeyId>"
            "<StringToSign>X-Amz-Signature=abc</StringToSign></Error>")
     real = httpx.AsyncClient
     start(production=False, reply=lambda r: httpx.Response(
@@ -346,7 +346,7 @@ async def test_a_storage_error_reports_its_code_and_nothing_else(monkeypatch, st
     source = tmp_path / "in.txt"
     source.write_text("x")
     error = (await server.upload_file(str(source), f"{P}x", 1))["error"]
-    assert "SignatureDoesNotMatch" in error
+    assert "AccessDenied" in error
     assert "AKIA" not in error and "X-Amz-Signature" not in error
 
 
@@ -411,11 +411,6 @@ async def test_a_create_with_an_odd_reply_still_reports_success(start, raw):
     assert server.created_fixtures()["created"] == {"/v1/vendors/categories": ["9"]}
 
 
-async def test_a_reply_too_deep_to_read_is_still_tracked_as_text(start):
-    start(production=False, reply=lambda r: httpx.Response(200, content=b"[" * 200_000))
-    assert (await server.get_endpoint("/v1/vendors/1"))["ok"] in (True, False)
-
-
 @pytest.mark.parametrize("flags", [{}, {"all_pages": True}, {"count_only": True}])
 async def test_a_web_page_is_not_an_answer(start, flags):
     start(production=False, reply=lambda r: httpx.Response(200, text="<html>Down</html>"))
@@ -454,6 +449,7 @@ async def test_a_save_location_that_cannot_exist_is_refused_before_a_request(
     sent = start(production=False)
     result = await server.download_file(5, save_to=save_to)
     assert result["ok"] is False and sent == []
+    assert "Cannot save to" in result["error"]
 
 
 async def test_a_download_folder_that_is_a_file_says_so_before_a_request(

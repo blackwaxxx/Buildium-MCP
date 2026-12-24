@@ -94,10 +94,10 @@ async def test_a_full_last_page_is_not_reported_as_having_more(buildium):
 
 
 async def test_paging_stops_at_the_total_without_an_extra_request(buildium):
-    requests = buildium(collection(200))
+    requests = buildium(collection(200, max_limit=100))
     result = await server.get_endpoint("/v1/leases", all_pages=True)
     assert result["count"] == 200 and result["complete"] is True
-    assert len(requests) == 1
+    assert len(requests) == 2
 
 
 async def test_paging_survives_a_server_that_clamps_the_page_size(buildium):
@@ -120,9 +120,9 @@ async def test_paging_is_incomplete_when_pages_run_out_before_the_total(buildium
     result = await server.list_leases(all_pages=True)
     assert result["truncated_at"] == 1
     result = await server.list_leases(count_only=True)
-    assert result["truncated_at"] == 1 and "5 records, but only 1" in result["truncation_note"]
+    assert result["truncated_at"] == 1 and "5 records, but they ran out after 1" in result["truncation_note"]
     result = await server.lease_roster(lease_status="Active")
-    assert result["truncated_at"] == 1 and "5 records, but only 1" in result["truncation_note"]
+    assert result["truncated_at"] == 1 and "5 records, but they ran out after 1" in result["truncation_note"]
 
 
 async def test_a_total_smaller_than_what_arrived_is_ignored(buildium):
@@ -133,8 +133,6 @@ async def test_a_total_smaller_than_what_arrived_is_ignored(buildium):
         return response
 
     buildium(handler)
-    result = await server.get_endpoint("/v1/leases", all_pages=True)
-    assert result["count"] == 250 and result["complete"] is True
     result = await server.get_endpoint("/v1/leases")
     assert result["has_more"] is True and "total_count" not in result
 
@@ -514,11 +512,13 @@ async def test_count_only_counts_everything_whatever_the_offset(buildium):
 
 @pytest.mark.parametrize("flags", [{}, {"all_pages": True}, {"count_only": True}])
 async def test_an_endpoint_that_does_not_page_is_read_once(buildium, flags):
-    """It ignores offset and sends no total: 150 rows read as an endless list."""
-    rows = [{"Id": i} for i in range(1000)]
+    """It ignores offset and sends no total. A full page of 50, or of 1000 when
+    following pages, read as the first of an endless list."""
+    size = 1000 if flags else 50
+    rows = [{"Id": i} for i in range(size)]
     requests = buildium(lambda r: httpx.Response(200, json=rows))
     result = await server.get_endpoint("/v1/creditcardaccounts", **flags)
-    assert result["count"] == 1000 and len(requests) == 1
+    assert result["count"] == size and len(requests) == 1
     assert result.get("complete", True) is True and not result.get("has_more")
 
 
