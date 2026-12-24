@@ -183,14 +183,15 @@ class Live:
                 return f"{where} cannot be {value!r}"
         return None
 
-    async def write(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
+    async def write(self, method: str, path: str, body: Any = None, *,
+                    quiet: bool = False) -> dict[str, Any]:
         self._allowed(method, path, body)
         wrong = self.mistake(method, path, body)
         if wrong:
             self.note(self.key(method, path), "failed", f"a mistake in this script: {wrong}")
             return {"ok": False, "error": wrong}
         result = await self.server.call_endpoint(method, path, body=body, confirm=True)
-        if not result["ok"]:
+        if not result["ok"] and not (quiet and result.get("status") == 422):
             self.note(self.key(method, path), "refused", result["error"])
         return result
 
@@ -238,11 +239,10 @@ class Live:
         """The record as the request that writes it, and that request's schema."""
         endpoint = self.rt.index.resolve_path(method, path)[0]
         schema = self.rt.index.body_schema(endpoint)
-        state = self.changes.state_path(self.rt.index, method, path)
-        read = self.rt.index.resolve_path("GET", state)[0]
-        body = self.changes.rebuild(self.rt.index, schema, record,
-                                    shown=self.rt.index.reply_schema(read))
-        return self.changes._settle(body, None), schema
+        body = self.changes.view(self.rt.index, {
+            "method": method, "path": path,
+            "state_path": self.changes.state_path(self.rt.index, method, path)}, record)
+        return self.changes.fit(self.changes._settle(body, None), record), schema
 
     def _required(self, schema: Any) -> set[str]:
         names, pending = set(), [schema]
@@ -273,8 +273,10 @@ class Live:
                 needed = self._required(schema)
                 body = {**{k: v for k, v in full.items() if k in needed},
                         **(also or {}), **change}
-            made = await self.write(method, path, body)
+            made = await self.write(method, path, body, quiet=what == "leaving the rest out")
             if not made["ok"]:
+                if what == "leaving the rest out" and made.get("status") == 422:
+                    self.note(op, "required", made["error"][-260:])
                 continue
             edited = await self.get(state)
             touched = [f for f, _a, _b in self.changed(before, edited)]
@@ -495,7 +497,7 @@ async def rental(live: Live) -> None:
         "Name": f"{P}contact", "Email": "contact@example.com", "PhoneNumber": "617-555-0100"})
     if contact:
         await live.edit(f"/v1/rentals/units/listingcontacts/{contact['record']['Id']}",
-                        {"Name": f"{P}contact2"})
+                        {"Name": f"{P}contact2"}, also={"Email": "contact@example.com"})
         listing = {"AvailableDate": (TODAY + timedelta(days=60)).isoformat(), "Rent": 1100,
                    "Deposit": 500, "LeaseTerms": "1 year", "IsManagedExternally": False,
                    "ContactId": contact["record"]["Id"]}
@@ -506,7 +508,8 @@ async def rental(live: Live) -> None:
                 live.note(live.key("PUT", f"{unit}/listing"), "passed" if gone else "failed",
                           {"edit": "new listing", "gone": gone})
             await live.write("PUT", f"{unit}/listing", listing)
-            await live.edit(f"{unit}/listing", {"Rent": 1200})
+            await live.edit(f"{unit}/listing", {"Rent": 1200},
+                            also={"ContactId": contact["record"]["Id"]})
             await live.delete_and_undo(f"{unit}/listing")
     owner = await live.create("/v1/rentals/owners", {
         "IsCompany": False, "FirstName": f"{P}Dee", "LastName": "Owner", "Address": ADDRESS,
@@ -514,7 +517,7 @@ async def rental(live: Live) -> None:
         "Email": "owner@example.com", "PhoneNumbers": {"Home": "617-555-0100"}})
     if owner:
         address = f"/v1/rentals/owners/{owner['record']['Id']}"
-        await live.edit(address, {"LastName": "Changed"})
+        await live.edit(address, {"LastName": "Changed"}, also={"FirstName": f"{P}Dee"})
         await live.notes(address)
     group = await live.create("/v1/propertygroups", {
         "Name": f"{P}group-{c['stamp']}", "PropertyIds": [c["property"]], "Description": "test"})
@@ -583,7 +586,10 @@ async def meters(live: Live, parent: str, unit: int) -> None:
         live.note(op, "passed" if gone else "failed", {"edit": "new readings", "left": left})
     await live.write("PUT", path, body(10))
     before = await live.get(path, **query)
-    made = await live.write("PUT", path, body(20))
+    changed = body(20)  # without the row's ID it is a 409, "details already exist"
+    for row, old in zip(changed["Details"], (before or {}).get("Details") or []):
+        row["Id"] = old.get("Id")
+    made = await live.write("PUT", path, changed)
     if made["ok"] and await live._undo(op, made["change"], "changed readings"):
         left = live.changed(await live.get(path, **query), before)
         live.note(op, "failed" if left else "passed", {"edit": "changed", "not_back": left[:5]})
@@ -634,12 +640,12 @@ async def lease(live: Live) -> None:
     payment = await live.create(f"{path}/payments", {**pay, "Lines": [line]})
     if payment:
         address = f"{path}/payments/{payment['record']['Id']}"
-        made = await live.write("PUT", address, {
-            "Date": TODAY.isoformat(), "PaymentMethod": "Check", "Memo": f"{P}changed",
-            "Lines": [line]})
-        if made["ok"]:
-            live.note(live.key("PUT", address), "passed" if "by hand" in made["change"]["undo"]
-                      else "failed", made["change"]["undo"][:80])
+        await live.edit(address, {"Memo": f"{P}changed"})
+        await live.edit(address, {"Lines": [{"Amount": 30, "GLAccountId": c["income"]}]})
+        # Only a payment that has been deposited can be reversed.
+        await live.create(f"/v1/bankaccounts/{c['bank1']}/deposits", {
+            "EntryDate": TODAY.isoformat(), "Memo": f"{P}deposit",
+            "PaymentTransactionIds": [payment["record"]["Id"]]}, quiet=True)
         await live.create(f"{path}/reversepayments", {
             "EntryDate": TODAY.isoformat(), "PaymentTransactionId": payment["record"]["Id"]})
     # A deposit to withhold from, then the withholding.
@@ -650,10 +656,8 @@ async def lease(live: Live) -> None:
     made = await live.create(f"{path}/applieddeposits", held)
     if made:
         address = f"{path}/applieddeposits/{made['record']['Id']}"
-        changed = await live.write("PUT", address, {**held, "Memo": f"{P}changed"})
-        if changed["ok"]:
-            live.note(live.key("PUT", address), "passed" if "by hand" in changed["change"]["undo"]
-                      else "failed", changed["change"]["undo"][:80])
+        await live.edit(address, {"Memo": f"{P}changed"},
+                        also={"DepositLiabilityGLAccountId": c["liability"]})
     if c["tenants"]:
         await live.create(f"{path}/refunds", {
             "Date": TODAY.isoformat(), "PayeeUserIds": [c["tenants"][0]], "Memo": f"{P}refund",
@@ -675,17 +679,19 @@ async def lease(live: Live) -> None:
         "StartDate": (TODAY + timedelta(days=90)).isoformat(), "RentCycle": "Monthly",
         "BackdateCharges": False, "Charges": [{
             "GlAccountId": c["income"], "Amount": 1100, "Memo": f"{P}rent",
+            "PostDaysInAdvance": 5,
             "NextDueDate": (TODAY + timedelta(days=90)).isoformat()}]})
     if rent:
         await live.edit(f"{path}/rent/{rent['record']['Id']}", {"Charges": [{
             "GlAccountId": c["income"], "Amount": 1150, "Memo": f"{P}rent",
+            "PostDaysInAdvance": 5,
             "NextDueDate": (TODAY + timedelta(days=90)).isoformat()}]},
             also={"BackdateCharges": False})
     # Last, because it ends the lease as the rest of this group knew it.
     await live.create(f"{path}/renewals", {
         "LeaseType": "Fixed", "LeaseToDate": (TODAY + timedelta(days=800)).isoformat(),
-        "SendWelcomeEmail": False, "TenantIds": c["tenants"], "Rent": {
-            "Cycle": "Monthly", "Charges": [{
+        "SendWelcomeEmail": False, "TenantIds": c["tenants"],
+        "AutomaticallyMoveOutTenants": False, "Rent": {"Cycle": "Monthly", "Charges": [{
                 "Amount": 1200, "GlAccountId": c["income"],
                 "NextDueDate": (TODAY + timedelta(days=430)).isoformat()}]}})
 
@@ -739,10 +745,7 @@ async def association(live: Live) -> None:
         **paid, "SendEmailReceipt": False, "Lines": lines})
     if made:
         address = f"{account}/payments/{made['record']['Id']}"
-        changed = await live.write("PUT", address, {**paid, "Memo": f"{P}x", "Lines": lines})
-        if changed["ok"]:
-            live.note(live.key("PUT", address), "passed" if "by hand" in changed["change"]["undo"]
-                      else "failed", changed["change"]["undo"][:80])
+        await live.edit(address, {"Memo": f"{P}changed"})
     await live.create(f"{account}/autoallocatedpayments", {
         **paid, "SendEmailReceipt": False, "TotalAmount": 5})
     recurring = {"PostDaysInAdvance": 5, "Frequency": "Monthly", "Duration": "SpecificNumber",
@@ -770,7 +773,7 @@ async def association(live: Live) -> None:
         if made:
             live.note(live.key("POST", f"{folder}/uploads"), "passed", made["change"]["undo"][:80])
     spare = await live.create("/v1/associations", {
-        "Name": f"{P}spare-{c['stamp']}", "OperatingBankAccountId": c["bank1"],
+        "Name": f"{P}spare-association-{c['stamp']}", "OperatingBankAccountId": c["bank1"],
         "Address": ADDRESS}, quiet=True)
     if spare:
         await switch(live, f"/v1/associations/{spare['record']['Id']}")
@@ -847,7 +850,7 @@ async def money(live: Live) -> None:
         "Description": "test"})
     if made:
         await live.edit(f"/v1/glaccounts/{made['record']['Id']}", {"Description": "changed"},
-                        also={"IsCashAsset": False})
+                        also={"IsCashAsset": False, "AccountNumber": f"9{c['stamp']}"[:10]})
     made = await live.create("/v1/creditcardaccounts", {
         "Name": f"{P}card-{c['stamp']}", "PaymentDueDay": 15, "CreditLimit": 1000})
     if made:
@@ -893,7 +896,8 @@ async def office(live: Live) -> None:
     """Vendors, tasks, work orders, applicants, custom fields, files, images."""
     c, stamp = live.ctx, live.ctx["stamp"]
     vendor = f"/v1/vendors/{c['vendor']}"
-    await live.edit(vendor, {"Comments": "changed"})
+    await live.edit(vendor, {"Comments": "changed"},
+                    also={"CompanyName": (await live.get(vendor) or {}).get("CompanyName")})
     await live.notes(vendor)
     await live.edit(f"/v1/vendors/categories/{c['vendor_category']}", {"Name": f"{P}vc2-{stamp}"})
     await live.edit(f"/v1/files/categories/{c['file_category']}", {"Name": f"{P}fc2-{stamp}"})
@@ -909,7 +913,6 @@ async def office(live: Live) -> None:
         "todorequests": {},
         "contactrequests": {"ContactDetail": {"FirstName": f"{P}Hal", "LastName": "Caller"}},
         "residentrequests": {"UnitAgreementId": c["lease"], "ShareWithRentalOwners": False,
-                             "ShareWithBoardMembers": False,
                              "RequestedByEntityId": (c["tenants"] or [None])[0]},
     }.items():
         body = {**task, **extra}
@@ -953,10 +956,12 @@ async def office(live: Live) -> None:
     applicant = await live.create("/v1/applicants", person)
     if applicant:
         address = f"/v1/applicants/{applicant['record']['Id']}"
-        await live.edit(address, {"LastName": "Changed"})
+        await live.edit(address, {"LastName": "Changed"}, also={"UnitId": c["unit2"]})
         await live.notes(address)
-        group = await live.create("/v1/applicants/groups", {
-            "UnitId": c["unit2"], "ApplicantIds": [applicant["record"]["Id"]]})
+        second = await live.create("/v1/applicants", {**person, "FirstName": f"{P}Jo"}, quiet=True)
+        group = second and await live.create("/v1/applicants/groups", {
+            "UnitId": c["unit2"],
+            "ApplicantIds": [applicant["record"]["Id"], second["record"]["Id"]]})
         if group:
             await live.edit(f"/v1/applicants/groups/{group['record']['Id']}",
                             {"ApplicantGroupStatus": "Approved"})
@@ -972,8 +977,7 @@ async def office(live: Live) -> None:
         if row:
             address = f"/v1/files/{row['Id']}"
             await live.edit(address, {"Title": f"{P}retitled"})
-            await live.edit(f"{address}/sharing", {"Rental": {"RentalOwners": False,
-                                                              "Tenants": False}})
+            await sharing(live, f"{address}/sharing")
             got = await live.server.download_file(row["Id"], f"library-{row['Id']}",
                                                   overwrite=True)
             same = got["ok"] and Path(got["saved_to"]).read_bytes() == data
@@ -996,6 +1000,16 @@ async def office(live: Live) -> None:
             ids = [row["Id"] for row in await live.get(folder) or []]
             if len(ids) > 1:
                 await live.edit(f"{folder}/order", {"Ids": ids[::-1]})
+
+
+async def sharing(live: Live, path: str) -> None:
+    """Buildium takes only the settings of the file's own kind, so edit() will not
+    do. The property's owners are this script's, at example.com."""
+    before, op = await live.get(path), live.key("PUT", path)
+    made = await live.write("PUT", path, {"Rental": {"RentalOwners": True, "Tenants": False}})
+    if made["ok"] and await live._undo(op, made["change"], "sharing"):
+        left = live.changed(await live.get(path), before)
+        live.note(op, "failed" if left else "passed", {"not_back": left[:4]})
 
 
 PNG = bytes.fromhex(
@@ -1022,15 +1036,22 @@ async def custom_fields(live: Live) -> None:
     address = f"/v1/customfields/definitions/{field}"
     await live.edit(address, {"Name": f"{P}field3-{stamp}"}, method="PATCH")
     values = f"{base}/entityId/{c['vendor']}/values"
+    op = live.key("POST", values)
+
+    async def now() -> dict[int, dict[str, Any]]:
+        return {row["DefinitionId"]: row for row in await live.get(values) or []}
+
     for text in ("first", "second"):
-        before = await live.get(values)
-        made = await live.write("POST", values, [{"DefinitionId": field, "RawValue": text}])
-        if made["ok"] and await live._undo(live.key("POST", values), made["change"], text):
-            left = [d for d in live.changes.differences(await live.get(values), before)
-                    if d[1] or d[2]]
-            live.note(live.key("POST", values), "failed" if left else "passed",
-                      {"value": text, "not_back": left[:4]})
-        await live.write("POST", values, [{"DefinitionId": field, "RawValue": text}])
+        had = (await now()).get(field) or {}
+        row = {"DefinitionId": field, "RawValue": text, **(
+            {"Id": had["Id"]} if had else {})}  # a value it has is known by its ID
+        made = await live.write("POST", values, [row])
+        if made["ok"] and await live._undo(op, made["change"], text):
+            back = ((await now()).get(field) or {}).get("RawValue")
+            live.note(op, "passed" if back == had.get("RawValue") else "failed",
+                      {"value": text, "was": had.get("RawValue"), "is": back})
+        had = (await now()).get(field) or {}
+        await live.write("POST", values, [{**row, **({"Id": had["Id"]} if had else {})}])
     await live.delete_and_undo(address, "/v1/customfields/definitions")
 
 
@@ -1047,6 +1068,7 @@ async def run_group(name: str) -> int:
     shared = STATE / "context.json"
     ctx = ({"stamp": time.strftime("%m%d%H%M%S")} if name == "setup"
            else json.loads(shared.read_text()))
+    ctx["stamp"] = time.strftime("%m%d%H%M%S")  # names of its own for each run
     live = Live(name, ctx)
     try:
         await (setup if name == "setup" else GROUPS[name])(live)
@@ -1072,7 +1094,8 @@ def report() -> int:
     for ep in get_index().endpoints:
         if ep.method == "get":
             continue
-        states = {r["state"] for r in rows.get(ep.key, [])}
+        # "required": Buildium wants the fields that attempt left out.
+        states = {r["state"] for r in rows.get(ep.key, [])} - {"required"}
         never = next((why for pattern, why in NEVER if re.search(pattern, ep.path)), None)
         state = ("not called: " + never if never and not states else
                  "FAILED" if "failed" in states else

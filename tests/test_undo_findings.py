@@ -15,6 +15,7 @@ from test_changes import (  # noqa: F401 (fixtures)
     Fake,
     edit,
     log_lines,
+    plain,
     start,
     storage,
 )
@@ -31,7 +32,7 @@ async def undo(c, confirm=True):
 
 
 def body(fake, m):
-    return json.loads(fake.sent(m)[-1].content)
+    return plain(fake.sent(m)[-1].content)
 
 
 def last_id(i=0):
@@ -650,7 +651,7 @@ async def test_note_about_line_references(start):
 async def test_patch_in_another_case(start):
     fake = start({"/v1/bills/9": {"Id": 9, "Memo": "old"}})
     fake.on["PATCH", "/v1/bills/9"] = lambda r: (
-        fake.records["/v1/bills/9"].update(Memo=json.loads(r.content)["memo"]) or ok({})
+        fake.records["/v1/bills/9"].update(Memo=plain(r.content)["memo"]) or ok({})
     )
     made = await edit("/v1/bills/9", "PATCH", {"memo": "new"})
     assert made["change"]["undo"] == "available"

@@ -376,6 +376,14 @@ async def _call(
         }
     endpoint, request_path = resolved
 
+    if method.upper() == "PATCH" and isinstance(body, list):
+        body = changes.plain_patch(body)
+        if body is None:
+            return _err(InvalidArgument(
+                "Give the fields to change as an object, such as {\"Memo\": \"new\"}. It is sent "
+                "as the JSON Patch Buildium wants. Of operations, only adding, replacing and "
+                "removing a whole field can be checked and recorded."))
+
     # Guards and tracking operate on the concrete path — the templated spec path
     # has no record ID in it, so ownership could never be established from it.
     try:

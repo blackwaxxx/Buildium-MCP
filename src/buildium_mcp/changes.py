@@ -277,6 +277,21 @@ def may_be_absent(method: str, path: str) -> bool:
     return method == "PUT" and _MADE_BY_PUT.search(path) is not None
 
 
+def plain_patch(operations: list[Any]) -> dict[str, Any] | None:
+    """A JSON Patch as {field: value}, or None if it is more than that. Only then
+    can the write guard see which fields it sets, and the log what it replaces."""
+    out = {}
+    for step in operations:
+        if not isinstance(step, dict):
+            return None
+        name = re.fullmatch(r"/([^/]+)", str(step.get("path")))
+        if not name or step.get("op") not in ("add", "replace", "remove") or (
+                step["op"] != "remove" and "value" not in step):
+            return None
+        out[name[1].replace("~1", "/").replace("~0", "~")] = step.get("value")
+    return out
+
+
 def is_upsert(path: str) -> bool:
     return _UPSERT.search(path) is not None
 
@@ -466,6 +481,8 @@ def rebuild(index: SpecIndex, schema: Any, record: Any, where: str = "",
     properties, items, _open = index.shape(schema)
     shown_properties, shown_items, _open = index.shape(shown)
     if items is not None:
+        if record is None:
+            return None
         rows = record if isinstance(record, list) else []
         return [rebuild(index, items, row, f"{where}[{i}]", missing, shown_items,
                         as_shown=as_shown) for i, row in enumerate(rows)]
@@ -551,6 +568,53 @@ def _settle(wanted: Any, now: Any, missing: list[str] | None = None, where: str 
     return out
 
 
+# Money received or withheld is read as the ledger transaction it is.
+_AS_TRANSACTION = re.compile(
+    r"^/v1/(leases|associations/ownershipaccounts)/\d+/(payments|applieddeposits)/\d+$")
+
+
+def restate(path: str, record: Any) -> Any:
+    """A reading of what is at `path`, in the words its request uses.
+
+    A ledger counts money received as negative, and a payment as positive.
+    """
+    if not _AS_TRANSACTION.match(path) or not isinstance(record, dict) or (
+            not isinstance(record.get("Journal"), dict)):
+        return record
+    lines = [{"GLAccountId": _dig(line, "GLAccount.Id"),
+              "Amount": -line["Amount"] if line.get("Amount") else line.get("Amount")}
+             for line in record["Journal"].get("Lines") or []]
+    out = {"Date": record.get("Date"), "Memo": record["Journal"].get("Memo"), "Lines": lines}
+    if path.rpartition("/")[0].endswith("/applieddeposits"):
+        return {**out, "EntryDate": out["Date"]}
+    return {**out, "PaymentMethod": record.get("PaymentMethod"),
+            "ReferenceNumber": record.get("CheckNumber"),
+            "PayeeUserId": record.get("PayeeTenantId") or record.get("PayeeAssociationOwnerId")}
+
+
+def view(index: SpecIndex, change: dict[str, Any], record: Any,
+         missing: list[str] | None = None, *, as_shown: bool = False) -> Any:
+    """A reading of what `change` was made to, as the body of its request."""
+    resolved = index.resolve_path(change["method"], change["path"])
+    assert resolved is not None
+    restated = restate(change["path"], record)
+    shown = _shown(index, change.get("state_path") or change["path"])
+    return rebuild(index, index.body_schema(resolved[0]), restated, missing=missing,
+                   shown=shown if restated is record else None, as_shown=as_shown)
+
+
+def fit(body: dict[str, Any], record: Any) -> dict[str, Any]:
+    """`body` without what Buildium shows of this record and then refuses.
+
+    An asset reads as a quantity of 1, and "Quantity must be empty for Asset
+    items". Found in the sandbox; the documentation does not say.
+    """
+    if isinstance(record, dict) and record.get("ItemType") == "Asset":
+        return {k: v for k, v in body.items()
+                if k not in ("Quantity", "MinimumQuantityInStorage")}
+    return body
+
+
 def _drop_dead_ids(wanted: Any, now: Any) -> Any:
     """`wanted` without the IDs of rows that are no longer there. Buildium gives a
     row that is written again a new one."""
@@ -597,14 +661,16 @@ def edited_differences(
     resolved = index.resolve_path(change["method"], change["path"])
     if resolved is None or change.get("state_path") != _own_state(index, change):
         return differences(a, b)
-    schema = index.body_schema(resolved[0])
-    shown = _shown(index, change["state_path"])
     sides, uncarried = [], set()
     for record in (a, b):
         missing: list[str] = []
-        sides.append(_without_row_ids(rebuild(
-            index, schema, record, missing=missing, shown=shown, as_shown=True))
-            if record is not None else None)
+        side = (_without_row_ids(view(index, change, record, missing, as_shown=True))
+                if record is not None else None)
+        if is_upsert(change["path"]) and isinstance(side, list):
+            # A value that was cleared stays as a row with none.
+            side = sorted((row for row in side if row.get("RawValue") not in _EMPTY),
+                          key=lambda row: str(row.get("DefinitionId")))
+        sides.append(side)
         uncarried |= {_top(name) for name in missing}
     found = differences(*sides)
     # A second office number has no place in the request. It is still there to
@@ -647,12 +713,13 @@ def _top(name: str) -> str:
 def _own_state(index: SpecIndex, change: dict[str, Any]) -> str | None:
     """Where the state is read, if a reading there has the fields of the request."""
     path = change["path"]
-    if path.endswith("/order"):
-        return path.rpartition("/")[0]
+    if path.endswith("/order") or _AS_TRANSACTION.match(path):
+        return state_path(index, change["method"], path)
     return path if index.resolve_path("GET", path) else None
 
 # Buildium's own bookkeeping. It moves without anybody changing the record.
-_VOLATILE = re.compile(r"^(LastUpdated\w*|LastModified\w*|Href|\w*Url|Balance)$")
+_VOLATILE = re.compile(r"^(LastUpdated\w*|LastModified\w*|CreatedDateTime|UploadedDateTime"
+                       r"|Href|\w*Url|Balance)$")
 
 
 def local_day(timestamp: str) -> str:
@@ -745,7 +812,7 @@ def plan_undo(index: SpecIndex, change: dict[str, Any], now: Any = None) -> Plan
                         change.get("after_query") or change.get("state_query") or {},
                         notes=["There was nothing here before, so undoing deletes it."])
         raise CannotUndo("What was here before is not in the change log.")
-    if last != "order" and change.get("state_path") != path:
+    if change.get("state_path") != _own_state(index, change):
         raise CannotUndo(f"{BY_HAND}.")
     return _plan_edit(index, change, now)
 
@@ -765,23 +832,24 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
     schema = index.body_schema(resolved[0])
     missing: list[str] = []
     now = now if now is not None else change.get("after")
-    shown = _shown(index, change.get("state_path") or change["path"])
-    wanted = rebuild(index, schema, change["before"], missing=missing, shown=shown)
-    current = (rebuild(index, schema, now, shown=shown, as_shown=True)
-               if now is not None else {})
+    wanted = view(index, change, change["before"], missing)
+    current = view(index, change, now, as_shown=True) if now is not None else {}
     sent = change.get("body")
 
     if isinstance(wanted, list):
         # Custom field values: the ones that were added are cleared.
         had = {row.get("DefinitionId") for row in wanted}
         wanted += [{**row, "RawValue": None} for row in current
-                   if row.get("DefinitionId") not in had]
+                   if row.get("DefinitionId") not in had and row.get("RawValue") not in _EMPTY]
         return Plan("POST", change["path"], body=_drop_dead_ids(wanted, current))
 
     # Before the record has been read, nobody can say which nulls are needed.
     settled = _settle(wanted, current, missing) if now is not None else wanted
-    body = _drop_dead_ids(settled, current)
-    renewed = body != settled and "/customfields/definitions/" in change["path"]
+    body = fit(_drop_dead_ids(settled, current), change["before"])
+    if change["path"].endswith("/sharing"):
+        # Every kind of file's settings are shown, and only this file's kind taken.
+        body = {k: v for k, v in body.items() if wanted.get(k) != current.get(k)}
+    renewed = _drop_dead_ids(settled, current) != settled and "/customfields/definitions/" in change["path"]
     if change["method"] == "PATCH":
         # A PATCH touches only what it names, and so does its reverse.
         keys = {str(k).lower() for k in sent} if isinstance(sent, dict) else set()
@@ -834,8 +902,7 @@ def hidden_fields(index: SpecIndex, change: dict[str, Any]) -> list[str]:
     if resolved is None or change.get("before") is None:
         return []
     missing: list[str] = []
-    rebuild(index, index.body_schema(resolved[0]), change["before"], missing=missing,
-            shown=_shown(index, change["state_path"]))
+    view(index, change, change["before"], missing)
     if change["method"] == "PUT":
         return missing
     named = {str(k).lower() for k in change.get("body") or {}}
@@ -848,8 +915,7 @@ def strangers(index: SpecIndex, change: dict[str, Any], now: Any) -> list[str]:
     sent = change.get("body")
     if resolved is None or not isinstance(sent, dict):
         return []
-    shown = _shown(index, change.get("state_path") or change["path"])
-    seen = rebuild(index, index.body_schema(resolved[0]), now, shown=shown, as_shown=True)
+    seen = view(index, change, now, as_shown=True)
     given = {str(k).lower(): v for k, v in sent.items()}
     out = []
     for name in dict.fromkeys(_top(f) for f, _a, _b in
@@ -981,7 +1047,7 @@ def _plan_recreate(index: SpecIndex, change: dict[str, Any]) -> Plan:
     schema = _post_schema(index, parent)
     body = rebuild(index, schema, before, missing=missing, shown=shown)
     _refuse_if_required(index, schema, missing)
-    return Plan("POST", parent, body=_drop_dead_ids(_settle(body, None), None),
+    return Plan("POST", parent, body=fit(_drop_dead_ids(_settle(body, None), None), before),
                 not_restorable=missing, notes=notes)
 
 

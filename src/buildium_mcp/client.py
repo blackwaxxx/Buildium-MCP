@@ -284,6 +284,12 @@ class BuildiumClient:
                 status=None,
             )
 
+        # The spec shows an object. Buildium refuses one, and takes a list of
+        # operations; found in the sandbox.
+        if method == "PATCH" and isinstance(body, dict):
+            body = [{"op": "replace", "path": "/" + str(k).replace("~", "~0").replace("/", "~1"),
+                     "value": v} for k, v in body.items()]
+
         params = {k: v for k, v in (query or {}).items() if v is not None}
         attempt = 0
 

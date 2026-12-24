@@ -27,6 +27,14 @@ VENDOR = {
 }
 
 
+def plain(content):
+    """A request's body. A PATCH is a list of operations; as what it sets."""
+    sent = json.loads(content) if content else None
+    if isinstance(sent, list) and sent and all(isinstance(x, dict) and "op" in x for x in sent):
+        return {step["path"][1:]: step["value"] for step in sent}
+    return sent
+
+
 class Fake:
     """Records by path. Enough of Buildium's behaviour to undo against."""
 
@@ -42,7 +50,7 @@ class Fake:
         special = self.on.get((method, path))
         if special is not None:
             return special(request) if callable(special) else special
-        body = json.loads(request.content) if request.content else None
+        body = plain(request.content)
         if method == "GET":
             if path in self.records:
                 return httpx.Response(200, json=self.records[path])
@@ -290,7 +298,7 @@ async def test_a_patch_is_undone_with_only_what_it_changed(start):
     fake = start({"/v1/bills/9": bill})
     change = (await edit("/v1/bills/9", "PATCH", {"Memo": "new"}))["change"]["id"]
     await server.undo_change(change, confirm=True)
-    assert json.loads(fake.sent("PATCH")[-1].content) == {"Memo": "old"}
+    assert plain(fake.sent("PATCH")[-1].content) == {"Memo": "old"}
     assert fake.records["/v1/bills/9"] == bill
 
 
@@ -510,10 +518,12 @@ async def test_custom_field_values_are_put_back(start):
 
 
 async def test_an_edit_with_no_direct_read_still_records_the_old_values(start):
-    """A lease payment has no GET of its own; the transaction behind it does."""
-    fake = start({"/v1/leases/2/transactions/77": {"Id": 77, "TotalAmount": 100.0}})
-    fake.on["PUT", "/v1/leases/2/payments/77"] = lambda r: httpx.Response(200, json={"Id": 77})
-    result = await edit("/v1/leases/2/payments/77", body={"Memo": "x"})
+    """A journal entry has no GET of its own; the transaction it is does, but that
+    does not say which side of it is the debit."""
+    fake = start({"/v1/generalledger/transactions/77": {"Id": 77, "TotalAmount": 100.0}})
+    path = "/v1/generalledger/journalentries/77"
+    fake.on["PUT", path] = lambda r: httpx.Response(200, json={"Id": 77})
+    result = await edit(path, body={"Memo": "x"})
     detail = server.list_changes(change_id=result["change"]["id"])["change"]
     assert detail["before"]["TotalAmount"] == 100.0
     assert "by hand" in result["change"]["undo"]

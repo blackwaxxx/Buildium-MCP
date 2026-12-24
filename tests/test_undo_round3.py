@@ -7,6 +7,7 @@ import pytest
 from test_changes import (  # noqa: F401 (fixtures)
     VENDOR,
     edit,
+    plain,
     start,
     storage,
 )
@@ -47,7 +48,7 @@ async def test_a_patch_that_filled_an_empty_field_is_undone_without_its_outcome(
     path = "/v1/bills/9"
     fake = start({path: {"Id": 9, "Memo": None, "ReferenceNumber": "R"}})
     fake.on["PATCH", path] = lambda r: fake.records[path].update(
-        json.loads(r.content)) or httpx.Response(500, json={})
+        plain(r.content)) or httpx.Response(500, json={})
     await edit(path, "PATCH", {"Memo": "x"})
     del fake.on["PATCH", path]
     result = await undo(server.list_changes()["changes"][0]["id"])
