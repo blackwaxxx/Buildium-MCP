@@ -3,7 +3,7 @@
 Why this server is shaped the way it is. For what it *does*, see the README;
 for what it deliberately does not do, see [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md).
 
-## 20 tools, not 462
+## 22 tools, not 462
 
 One tool per operation is the obvious design and it fails at this size. The
 Buildium spec is 298 paths, 462 operations, 519 schemas; the tool list alone
@@ -34,10 +34,11 @@ schema graph is both enormous and circular.
 ## Layers
 
 ```
-server.py    20 @mcp.tool functions; no logic beyond shaping a response
+server.py    22 @mcp.tool functions; no logic beyond shaping a response
 runtime.py   staged, deferred startup; the only place tools get their state
 config.py    modes, host allowlist, the download allowlist, the one decision fn
 client.py    HTTP, auth, retries, pagination, the transport guard
+changes.py   the change log, and how to reverse what is in it
 guards.py    write-mode enforcement and the fixture tracker
 spec.py      OpenAPI indexing, search, path matching, $ref resolution
 hints.py     limits Buildium enforces but its spec omits
@@ -107,6 +108,29 @@ without constructing a client.
 The path set is re-derived from the spec by a test, so a spec revision that adds
 an eighth download endpoint fails the build rather than quietly leaving that
 file type unreachable.
+
+## A change is recorded before it is made
+
+`run.log` says what was sent, which is not enough to undo anything: a `PUT`
+replaces a record, and what it replaced is gone. `changes.log` holds both.
+
+- **The intent is on disk before the request is sent**, with the record as it was,
+  and the outcome is a second line. A process that dies between the two leaves a
+  change listed as `unknown`, not one that nobody knows about. If the record cannot
+  be read, or the line cannot be written, the request is not sent.
+- **An undo does not send back what was read.** Buildium's requests and replies name
+  things differently (`CategoryId`, `Category.Id`), and it shows some values masked.
+  `changes.rebuild` makes a request body from the request's own schema, and reports
+  the fields it cannot fill. A masked tax ID sent back would become the tax ID.
+- **Two readings are compared only in what the request can write.** A bank balance
+  moves by itself, and the rows of a bill get new IDs each time it is saved.
+- **An undo is an ordinary write.** It goes through `check_write`, is recorded, and
+  can be undone. It is sent only if the record still is as the change left it, read
+  again just before sending.
+
+`tests/test_changes_spec.py` makes a plan for the reverse of every write in the spec
+and checks that Buildium's own schema would accept it. Whether the record really
+comes back is what `tests/undo_live.py` looks at, in a sandbox.
 
 ## The enum fails closed
 

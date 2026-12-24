@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Every write is recorded with what it replaced, in `changes.log`, and can be undone where
+  Buildium allows it. `buildium_list_changes` lists changes, from earlier sessions too, and
+  `buildium_undo_change` shows what undoing one would restore, then does it. The result of
+  a write has the change's ID and says at once whether it can be undone. Most creates
+  cannot: Buildium has no delete for them.
+- A file or image is copied to this machine before it is deleted, so that it can be
+  uploaded again.
+- `tests/undo_live.py` makes every kind of change in a sandbox, undoes it, and compares.
+
+### Changed
+- A write is not sent if the record it would change cannot be read first, or the change log
+  cannot be written. An edit takes three requests rather than one, and an API key needs read
+  access to what it writes. `BUILDIUM_CHANGE_LOG=off` turns this off, and undo with it.
+
 ## 0.3.0 — 2026-12-24
 
 ### Security
