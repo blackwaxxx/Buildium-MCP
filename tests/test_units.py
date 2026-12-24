@@ -2077,13 +2077,15 @@ async def test_roster_for_a_missing_lease_is_an_error(roster_runtime):
     assert result["ok"] is False and result["status"] == 404
 
 
-async def test_roster_passes_lease_status_through(roster_runtime):
+async def test_roster_filters_by_property_but_not_by_term_status(roster_runtime):
+    """leasetermstatuses drops tenants whose fixed term has ended even while
+    their lease is active, so the status is applied locally instead."""
     from buildium_mcp import server as server_mod
 
     transport = roster_runtime(10)
     await server_mod.lease_roster(lease_status="Active", property_id=7)
     page = transport.tenant_pages()[0]
-    assert page["leasetermstatuses"] == "Active" and page["propertyids"] == "7"
+    assert page["propertyids"] == "7" and "leasetermstatuses" not in page
 
 
 async def test_roster_omits_per_lease_detail_for_a_large_portfolio(roster_runtime, monkeypatch):

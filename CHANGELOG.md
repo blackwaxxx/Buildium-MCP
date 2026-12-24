@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+Read tools that returned a partial or wrong answer with nothing to say so:
+- `buildium_lease_roster` with `lease_status=Active` left out tenants who stayed
+  on after their fixed term ended. Buildium's tenant filter judges the term, not
+  the lease, so the status is now matched against each tenant's leases. This
+  reads past tenants too, so the call costs more requests in a large account.
+- `buildium_lease_roster` with `property_id` or `lease_status` also listed those
+  tenants' other leases, at other properties or in another state.
+- `buildium_lease_roster` listed people who had moved out of a lease that others
+  still hold. They are left out, and counted in `moved_out_excluded`.
+- `buildium_get` on a collection returned one page, 50 records by default, and
+  did not say there were more. It now reports `count`, `has_more`,
+  `next_offset` and `total_count`, as the list tools do.
+- `all_pages` and `count_only` on an endpoint that returns a single record
+  answered `count: 0, complete: true`. They now return an error. So does a
+  redirect, which used to pass as an empty success.
+- `fields` silently dropped a name it did not recognise, including the
+  `AccountDetails.Rent` form this server's own descriptions use. Dotted names
+  now work, and names no record has are listed in `fields_not_found`.
+- `lease_status` offered `Expired`, which Buildium does not have and answers
+  with an empty list. An unknown status is now refused, with the valid ones.
+- The sixteen appliance operations Buildium retired on 2026-10-19 were still
+  described as live. From its retirement date a notice says so.
+- `limit=0` returned a `next_offset` pointing back at the same page.
+
+### Changed
+- `total_count`, `has_more` and `complete` come from Buildium's `X-Total-Count`
+  header. The code assumed there was no total. Paging also no longer needs an
+  extra request to find the end of a collection.
+
 ## 0.2.1 — 2026-09-23
 
 ### Security

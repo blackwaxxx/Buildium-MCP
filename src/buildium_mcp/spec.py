@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -97,20 +98,25 @@ class Endpoint:
         }
         if self.deprecated:
             # Surfaced structurally, not left buried in prose. 16 operations
-            # are scheduled to start returning 410 Gone, and a caller picking
+            # return 410 Gone from 2026-10-19, and a caller picking
             # one out of search results needs to see that at the point of
             # choosing rather than after building a call around it.
             out["deprecated"] = True
             out["deprecation_notice"] = self.deprecation_notice()
         return out
 
-    def deprecation_notice(self) -> str:
+    def deprecation_notice(self, today: date | None = None) -> str:
         """The replacement and retirement date, lifted out of the description."""
         match = re.search(
-            r"deprecated and will start returning \*\*(\d+ Gone)\*\* on ([0-9-]+)\."
+            r"deprecated and will start returning \*\*(\d+ Gone)\*\* on (\d{4}-\d{2}-\d{2})\."
             r"\s*Use `([^`]+)` instead",
             self.description,
         )
+        if match and date.fromisoformat(match.group(2)) <= (today or date.today()):
+            return (
+                f"Retired: returns {match.group(1)} since {match.group(2)}. "
+                f"Use {match.group(3)} instead."
+            )
         if match:
             return (
                 f"Starts returning {match.group(1)} on {match.group(2)}; "

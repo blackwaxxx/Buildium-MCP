@@ -37,8 +37,8 @@ from .runtime import (
 from .shaping import (
     is_fixture as _is_fixture,
     list_result as _list_result,
-    project as _project,
     split_fixtures as _split_fixtures,
+    with_data as _with_data,
 )
 
 mcp = FastMCP("buildium_mcp")
@@ -102,9 +102,10 @@ ApiPath = Annotated[str, Field(
 Query = Annotated[dict[str, Any] | None, Field(
     description='Query-string parameters, e.g. {"statuses": "Active"}.')]
 Fields = Annotated[list[str] | None, Field(
-    description='Keep only these top-level fields in each record, e.g. ["Id", "Name"]. '
-                "Buildium records are large and carry tax IDs and addresses you may "
-                "not need.")]
+    description='Keep only these fields in each record, e.g. ["Id", "Name"]; a dot '
+                'reaches a nested one, e.g. "AccountDetails.Rent". Names no record has '
+                "come back in fields_not_found. Buildium records are large and carry "
+                "tax IDs and addresses you may not need.")]
 AllPages = Annotated[bool, Field(
     description="Follow pagination and return the records, up to 1000. Use it for "
                 "totals and other aggregates; a figure from one page is wrong "
@@ -120,6 +121,28 @@ Limit = Annotated[int, Field(description="Records per page, 1-1000.")]
 Offset = Annotated[int, Field(
     description="How many records to skip. Use next_offset from the previous page.")]
 PropertyId = Annotated[int | None, Field(description="Only this rental property.")]
+
+LEASE_STATUSES = ("Active", "Past", "Future")
+
+
+class _UnknownLeaseStatus(ValueError):
+    """Buildium answers a status it does not know with an empty list, which
+    reads as "there are none". Refused here instead."""
+
+
+def _lease_statuses(value: str | None) -> list[str]:
+    """The statuses in a comma-separated filter, spelled as Buildium does."""
+    known = {status.lower(): status for status in LEASE_STATUSES}
+    wanted = [part.strip() for part in (value or "").split(",") if part.strip()]
+    for part in wanted:
+        if part.lower() not in known:
+            raise _UnknownLeaseStatus(
+                f"{part!r} is not a lease status. Use {', '.join(LEASE_STATUSES)}, "
+                "or several separated by commas. A lease past its end date whose "
+                "tenants have not moved out is still Active; find those by "
+                "comparing LeaseToDate with today."
+            )
+    return [known[part.lower()] for part in wanted]
 
 
 def _err(exc: Exception) -> dict[str, Any]:
@@ -326,9 +349,10 @@ async def _call(
             )
         except BuildiumError as exc:
             return _err(exc)
-        return {"ok": True, "count": len(records), "complete": not truncated,
-                "truncated_at": MAX_AUTO_RECORDS if truncated else None,
-                "pages_followed": True, "data": _project(records, fields)}
+        return _with_data(
+            {"ok": True, "count": len(records), "complete": not truncated,
+             "truncated_at": len(records) if truncated else None,
+             "pages_followed": True}, records, fields)
 
     try:
         resp = await rt.client.request(method, request_path, query=query, body=body)
@@ -339,7 +363,29 @@ async def _call(
     if method.upper() == "POST" and isinstance(resp.data, dict):
         rt.tracker.record(request_path, resp.data.get("Id"), body)
 
-    return {"ok": True, "status": resp.status, "data": _project(resp.data, fields)}
+    # A list is one page of a collection. Say so, or 50 of 240 leases reads as
+    # all of them.
+    if method.upper() == "GET" and isinstance(resp.data, list):
+        page = _list_result(resp.data, _query_int(query, "limit", DEFAULT_PAGE_SIZE),
+                            _query_int(query, "offset", 0), fields, total=resp.total)
+        return {"ok": True, "status": resp.status, **page}
+
+    return _with_data({"ok": True, "status": resp.status}, resp.data, fields)
+
+
+# What Buildium returns when a request names no limit.
+DEFAULT_PAGE_SIZE = 50
+
+
+def _query_int(query: dict[str, Any] | None, name: str, default: int) -> int:
+    """An integer the caller put in the query string, whatever its case."""
+    for key, value in (query or {}).items():
+        if key.lower() == name:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return default
+    return default
 
 
 @mcp.tool(name="buildium_created_fixtures", annotations=LOCAL_ONLY)
@@ -607,7 +653,7 @@ async def _count_all(
         "ok": True,
         "count": len(flags) - fixtures if exclude_fixtures else len(flags),
         "complete": not truncated,
-        "truncated_at": MAX_SCAN_RECORDS if truncated else None,
+        "truncated_at": len(flags) if truncated else None,
         "pages_followed": True,
         "count_only": True,
     }
@@ -622,7 +668,7 @@ async def _count_all(
             )
     if truncated:
         result["truncation_note"] = (
-            f"Stopped after {MAX_SCAN_RECORDS} records with more remaining, so "
+            f"Stopped after {len(flags)} records with more remaining, so "
             "the count is a lower bound. Narrow the query with a filter."
         )
     return result
@@ -654,10 +700,10 @@ async def _get_list(
             "ok": True,
             "count": len(kept),
             "complete": not truncated,
-            "truncated_at": MAX_AUTO_RECORDS if truncated else None,
+            "truncated_at": len(records) if truncated else None,
             "pages_followed": True,
-            "data": _project(kept, fields),
         }
+        _with_data(result, kept, fields)
         if fixtures:
             result["fixture_count"] = len(fixtures)
             result["fixtures_excluded"] = exclude_fixtures
@@ -676,7 +722,7 @@ async def _get_list(
         return _err(exc)
     return _list_result(resp.data, limit, offset, fields,
                         fixture_prefix=rt.config.fixture_prefix,
-                        exclude_fixtures=exclude_fixtures)
+                        exclude_fixtures=exclude_fixtures, total=resp.total)
 
 
 @mcp.tool(name="buildium_list_rentals", annotations=READ_ONLY)
@@ -708,7 +754,7 @@ async def get_rental(
         resp = await rt.client.request("GET", f"/v1/rentals/{rental_id}")
     except BuildiumError as exc:
         return _err(exc)
-    return {"ok": True, "data": _project(resp.data, fields)}
+    return _with_data({"ok": True}, resp.data, fields)
 
 
 @mcp.tool(name="buildium_list_units", annotations=READ_ONLY)
@@ -732,7 +778,7 @@ async def list_units(property_id: PropertyId = None,
 @mcp.tool(name="buildium_list_leases", annotations=READ_ONLY)
 @_guarded
 async def list_leases(property_id: PropertyId = None,
-                      lease_status: Annotated[str | None, Field(description="Active, Future, Past or Expired.")] = None,
+                      lease_status: Annotated[str | None, Field(description="Active, Past or Future, or several separated by commas. A lease past its end date is still Active until its tenants move out.")] = None,
                       limit: Limit = 50, offset: Offset = 0,
                       fields: Fields = None,
                       all_pages: AllPages = False,
@@ -750,8 +796,13 @@ async def list_leases(property_id: PropertyId = None,
 
     To count, use count_only; for totals, all_pages."""
     rt = get_runtime()
+    try:
+        statuses = _lease_statuses(lease_status)
+    except _UnknownLeaseStatus as exc:
+        return _err(exc)
     return await _get_list(rt, "/v1/leases", limit, offset,
-                           {"propertyids": property_id, "leasestatuses": lease_status},
+                           {"propertyids": property_id,
+                            "leasestatuses": ",".join(statuses) or None},
                            fields, all_pages, exclude_fixtures, count_only)
 
 
@@ -767,7 +818,7 @@ async def get_lease(
         resp = await rt.client.request("GET", f"/v1/leases/{lease_id}")
     except BuildiumError as exc:
         return _err(exc)
-    return {"ok": True, "data": _project(resp.data, fields)}
+    return _with_data({"ok": True}, resp.data, fields)
 
 
 @mcp.tool(name="buildium_list_lease_transactions", annotations=READ_ONLY)
@@ -838,7 +889,7 @@ ROSTER_DETAIL_MAX_LEASES = 300
 async def lease_roster(
     lease_id: Annotated[int | None, Field(description="Only this lease. Reads just that lease's unit: two requests however large the account.")] = None,
     property_id: PropertyId = None,
-    lease_status: Annotated[str | None, Field(description='Active, Past or Future: only tenants with a lease term in that state. Active is usually what "who lives here" means, and skips years of past tenants.')] = None,
+    lease_status: Annotated[str | None, Field(description='Only leases in this state: Active, Past or Future, or several separated by commas. Active is usually what "who lives here" means, and includes tenants who stayed on after their fixed term ended.')] = None,
     limit: Annotated[int, Field(description="Page size used while reading tenants, 1-1000. It does not cap the roster.")] = 1000,
     exclude_fixtures: Annotated[bool, Field(description="Leave out tenants created by test tooling, whose names start with the fixture prefix (see buildium_health). When any are present the response says so either way.")] = False,
 ) -> dict[str, Any]:
@@ -853,16 +904,24 @@ async def lease_roster(
     membership, so this reads them and inverts the mapping locally.
 
     Every matching tenant is read, following pagination; `complete` says
-    whether that covered them all. Above 300 leases only the counts are
+    whether that covered them all. Someone who has moved out of a lease that is
+    still active is left out and counted in moved_out_excluded. Above 300 leases only the counts are
     returned (multi_tenant_lease_count and friends); narrow with property_id
     or lease_id for lease ids and names.
     """
     rt = get_runtime()
+    try:
+        statuses = _lease_statuses(lease_status)
+    except _UnknownLeaseStatus as exc:
+        return _err(exc)
+
+    # The status is applied below, to each tenant's own leases, and not sent as
+    # leasetermstatuses. That filter judges the term, not the lease: a tenant
+    # still living there after a fixed term ended has a Past term on an Active
+    # lease, and was missing from the Active roster with nothing to say so.
     query: dict[str, Any] = {}
     if property_id is not None:
         query["propertyids"] = property_id
-    if lease_status is not None:
-        query["leasetermstatuses"] = lease_status
 
     # A lease's tenants all belong to its unit, and the tenant endpoint can
     # filter by unit. That turns a whole-portfolio scan into two requests.
@@ -877,6 +936,29 @@ async def lease_roster(
 
     prefix = rt.config.fixture_prefix
 
+    def wanted(lease: Any) -> bool:
+        """A tenant arrives with every lease they have ever had, so matching
+        the query says nothing about any one of them."""
+        if not isinstance(lease, dict) or lease.get("Id") is None:
+            return False
+        if statuses and lease.get("LeaseStatus") not in statuses:
+            return False
+        return property_id is None or lease.get("PropertyId", property_id) == property_id
+
+    moved_out = 0
+
+    def has_left(lease: dict[str, Any], tenant_id: Any) -> bool:
+        """Whether this tenant moved out of a lease that others still hold.
+
+        A lease names everyone ever on it, and stays Active when one of several
+        tenants leaves. On a Past lease everyone has left, and they are the
+        answer to who was on it.
+        """
+        return lease.get("LeaseStatus") != "Past" and any(
+            isinstance(t, dict) and t.get("Id") == tenant_id and t.get("Status") == "MovedOut"
+            for t in lease.get("Tenants") or []
+        )
+
     def compact(tenant: Any) -> tuple[dict[str, Any], list[int]] | None:
         """Keep what the roster needs, and drop the rest of a ~2.5 KB record
         before the next page arrives."""
@@ -889,10 +971,13 @@ async def lease_roster(
         }
         if _is_fixture(tenant, prefix):
             person["IsFixture"] = True
-        lease_ids = [
-            lease["Id"] for lease in tenant.get("Leases") or []
-            if isinstance(lease, dict) and lease.get("Id") is not None
-        ]
+        nonlocal moved_out
+        matching = [lease for lease in tenant.get("Leases") or [] if wanted(lease)]
+        lease_ids = [x["Id"] for x in matching if not has_left(x, tenant.get("Id"))]
+        moved_out += len(matching) - len(lease_ids)
+        # Read, but not on any lease that was asked about.
+        if not lease_ids and (statuses or property_id is not None):
+            return None
         return person, lease_ids
 
     # All pages, not one: a lease's tenants can sit anywhere in the tenant
@@ -906,13 +991,12 @@ async def lease_roster(
         )
     except BuildiumError as exc:
         return _err(exc)
+    tenants_read = len(rows)
+    rows = [row for row in rows if row is not None]
 
     fixture_tenants = 0
     roster: dict[int, list[dict[str, Any]]] = {}
-    for row in rows:
-        if row is None:
-            continue
-        person, lease_ids = row
+    for person, lease_ids in rows:
         if person.get("IsFixture"):
             fixture_tenants += 1
             if exclude_fixtures:
@@ -935,7 +1019,7 @@ async def lease_roster(
     out: dict[str, Any] = {
         "ok": True,
         "complete": not truncated,
-        "truncated_at": MAX_SCAN_RECORDS if truncated else None,
+        "truncated_at": tenants_read if truncated else None,
         "lease_count": len(roster),
         "tenants_seen": len(rows),
         "multi_tenant_lease_count": len(multi),
@@ -955,11 +1039,13 @@ async def lease_roster(
             "the counts are included. Pass property_id or lease_id for lease "
             "ids and names."
         )
+    if moved_out:
+        out["moved_out_excluded"] = moved_out
     if truncated:
         out["truncation_note"] = (
-            f"Stopped after {MAX_SCAN_RECORDS} tenants with more remaining, so "
+            f"Stopped after {tenants_read} tenants with more remaining, so "
             "leases whose tenants lie past that point are missing or "
-            "undercounted. Pass property_id or lease_status to narrow the query."
+            "undercounted. Pass property_id to narrow the query."
         )
     if fixture_tenants:
         out["fixture_tenants"] = fixture_tenants

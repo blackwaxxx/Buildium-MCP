@@ -167,8 +167,10 @@ never in a record, and signed URLs are replaced by a placeholder.
 
 ## Pagination reports its own honesty
 
-`get_all_pages` infers the end of a collection from a short page. When it hits
-the record cap it issues a `limit=1` probe to determine whether the result is
-*actually* truncated, so a partial answer is labelled rather than silently
-wrong. Fixture exclusion is computed from server rows, not kept rows, so
+`get_all_pages` ends where Buildium's `X-Total-Count` header says the collection
+does, and reports the result as incomplete if the records run out sooner.
+Without that header it infers the end from a short page, and at the record cap
+issues a `limit=1` probe to determine whether the result is *actually*
+truncated. Either way a partial answer is labelled rather than silently wrong,
+and a response that is not a list is an error rather than an empty page. Fixture exclusion is computed from server rows, not kept rows, so
 filtering cannot corrupt the offsets.

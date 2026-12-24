@@ -314,7 +314,10 @@ existed, 1 after.
 It is built for large accounts. It reads every tenant, following pagination up
 to 100,000, and says in `complete` whether that was all of them. Given a
 `lease_id` it reads only that lease's unit, which is two requests however big
-the account is. `lease_status=Active` skips years of past tenants. Past 300
+the account is. `lease_status` and `property_id` are matched against each of a
+tenant's leases, so a former home does not appear in the answer, and `Active`
+includes tenants who stayed on after a fixed term ended. Someone who moved out
+of a lease others still hold is left out, and counted in `moved_out_excluded`. Past 300
 leases it returns counts (`multi_tenant_lease_count` and friends) instead of the
 tenant-by-tenant listing, which would be too large for one tool result; filter
 by property or lease for names.
@@ -332,6 +335,10 @@ addresses. Pass `fields` to keep only what you need:
 {"path": "/v1/rentals/owners",
  "fields": ["Id", "FirstName", "LastName", "PropertyIds"]}
 ```
+
+A dot reaches a nested field: `"AccountDetails.Rent"`. A name that no returned
+record has is listed in `fields_not_found`, so a typo does not read as missing
+data.
 
 ### Files
 
@@ -365,15 +372,18 @@ exception; file metadata still reads fine over GET.
 
 ### Pagination
 
-List tools return pagination metadata alongside the rows:
+List tools, and `buildium_get` on a collection, return pagination metadata
+alongside the rows:
 
 ```json
 {"ok": true, "count": 50, "limit": 50, "offset": 0,
- "has_more": true, "next_offset": 50, "data": [...]}
+ "has_more": true, "next_offset": 50, "total_count": 240, "data": [...]}
 ```
 
-`has_more` is inferred from a full page — Buildium returns no total count — so it
-is a hint, not a guarantee.
+`total_count` is Buildium's `X-Total-Count` header: every record the query
+matches, not just this page. It is left out when `exclude_fixtures` is on,
+because it counts them. If Buildium sends no total, `has_more` is inferred from
+a full page, and is then a hint rather than a guarantee.
 
 Pass `all_pages=true` to follow pagination to the end in one call, which is what
 you want whenever you are counting or aggregating. It returns `complete` rather
@@ -400,6 +410,9 @@ need the records themselves, past 1000 of them, narrow the query with the
 tool's filters and `fields`, or page by hand with `limit` (up to 1000) and
 `offset`. `buildium_lease_roster` is not bound by the cap either — see above.
 
+Both flags are for collections. On an endpoint that returns a single record
+they are an error, not a count of zero.
+
 ### Test fixtures
 
 Buildium supports `DELETE` on only 14 of its 462 operations, so any account
@@ -419,12 +432,12 @@ fixtures never causes the next page to skip records.
 
 ### Deprecated endpoints
 
-Sixteen operations — every appliance path — **start returning 410 Gone on
-2026-10-19**. `search_endpoints` and `describe_endpoint` report `deprecated:
+Sixteen operations — every appliance path — **return 410 Gone from
+2026-10-19**; use `/v1/inventoryassets` and its relatives instead. `search_endpoints` and `describe_endpoint` report `deprecated:
 true` with the retirement date and the replacement path, and deprecated
-endpoints rank below equivalent live ones without being hidden: at the time of
-writing the replacement API returns nothing, so the deprecated endpoints are
-still the only place the records exist.
+endpoints rank below equivalent live ones without being hidden. The notice
+changes on the retirement date: before it, the endpoint is still live and may be
+the only place the records exist; from then on, it is retired.
 
 ## Notes
 

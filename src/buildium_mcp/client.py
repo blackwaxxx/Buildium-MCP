@@ -154,6 +154,16 @@ class Response:
     data: Any
     headers: dict[str, str]
 
+    @property
+    def total(self) -> int | None:
+        """Records in the whole collection, from X-Total-Count.
+
+        Buildium sends it on list endpoints, counting what the query's filters
+        match and not just this page. None when absent or unreadable.
+        """
+        value = self.headers.get("x-total-count", "").strip()
+        return int(value) if value.isdecimal() else None
+
 
 class BuildiumClient:
     def __init__(self, config: Config):
@@ -283,7 +293,9 @@ class BuildiumClient:
                 await _sleep(_retry_after_seconds(resp.headers.get("Retry-After")))
                 continue
 
-            if resp.status_code >= 400:
+            # 3xx too: redirects are not followed, so there is no answer in one,
+            # and passing it on made a redirected list look like an empty one.
+            if resp.status_code >= 300:
                 raise self._translate(resp.status_code, data, method, path)
 
             return Response(
@@ -314,26 +326,50 @@ class BuildiumClient:
         result is retained. A tenant record is about 2.5 KB; a scan that needs
         three fields of each should not hold every full record in memory.
 
-        Buildium reports no total, so the end of a collection is detected by a
-        short page. A collection whose size is an exact multiple of page_size
-        therefore costs one extra request, which is the correct trade: the
-        alternative is silently stopping one page early.
+        The end of a collection is where X-Total-Count says it is. Without that
+        header it is a short page, so a collection whose size is an exact
+        multiple of page_size costs one extra request; the alternative is
+        silently stopping one page early.
+
+        Raises BuildiumError if the endpoint returns something other than a
+        list. Reading that as an empty page reported a lease that exists as
+        "count 0, complete".
         """
         records: list[Any] = []
         offset = 0
+        total: int | None = None
         while len(records) < max_records:
             limit = min(page_size, max_records - len(records))
             resp = await self.request(
                 "GET", path, query={**(query or {}), "limit": limit, "offset": offset}
             )
-            page = resp.data if isinstance(resp.data, list) else []
+            page = [] if resp.data is None else resp.data
+            if not isinstance(page, list):
+                raise BuildiumError(
+                    f"GET {path} returns a single record, not a list, so there are "
+                    "no pages to follow or records to count. Call it again without "
+                    "all_pages or count_only.",
+                    status=resp.status,
+                )
             records.extend(map(keep, page) if keep else page)
-            if len(page) < limit:
-                return records, False
             offset += len(page)
+            total = resp.total
+            if total is not None and page and total < offset:
+                total = None  # contradicted by the records already here
+            if total is None:
+                if len(page) < limit:
+                    return records, False
+            elif offset >= total:
+                return records, False
+            elif not page:
+                # Fewer records arrived than Buildium says exist.
+                return records, True
 
-        # We stopped at the cap. One more request decides whether that
-        # actually truncated anything, so the caller is never left guessing.
+        # We stopped at the cap. If no total says whether that actually
+        # truncated anything, one more request does, so the caller is never
+        # left guessing.
+        if total is not None:
+            return records, offset < total
         probe = await self.request("GET", path, query={**(query or {}), "limit": 1,
                                                        "offset": offset})
         more = bool(probe.data if isinstance(probe.data, list) else [])
