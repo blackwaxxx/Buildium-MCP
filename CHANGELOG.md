@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — unreleased
 
 ### Security
 - An ID in a path must be plain ASCII digits. `/v1/leases/%31%32%33/renewals`
