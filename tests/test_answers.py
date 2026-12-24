@@ -145,6 +145,11 @@ def test_the_total_is_omitted_when_fixtures_are_left_out():
     assert "total_count" not in out and out["next_offset"] == 2
 
 
+def test_an_empty_page_inside_a_collection_does_not_contradict_itself():
+    out = list_result([], limit=50, offset=100, total=240)
+    assert out["next_offset"] is None and out["has_more"] is False
+
+
 def test_an_empty_page_never_points_back_at_itself():
     """limit=0 returned has_more with next_offset 0: an endless loop."""
     out = list_result([], limit=0, offset=0)
@@ -463,6 +468,72 @@ async def test_a_page_that_cannot_exist_is_refused(buildium, query):
     requests = buildium(collection(240))
     result = await server.get_endpoint("/v1/leases", query=query)
     assert result["ok"] is False and requests == []
+
+
+@pytest.mark.parametrize("name, value", [
+    ("leasedateto", "soon"), ("leasedateto", "2026-02-30"), ("leasedateto", "01/31/2027"),
+    ("leasedateto", 20270131), ("lastupdatedfrom", "yesterday"), ("propertyids", "Gold St"),
+    ("propertyids", "1,x"), ("propertyids", ["1", "x"]), ("propertyids", 1.5),
+    ("propertyids", True),
+])
+async def test_a_value_buildium_cannot_read_is_refused(buildium, name, value):
+    """leasedateto=soon came back with all 240 leases."""
+    requests = buildium(collection(240))
+    result = await server.get_endpoint("/v1/leases", query={name: value})
+    assert result["ok"] is False and requests == []
+    assert name in result["error"]
+
+
+@pytest.mark.parametrize("path, query, sent", [
+    ("/v1/leases", {"leasedateto": "2027-01-31"}, {"leasedateto": "2027-01-31"}),
+    ("/v1/leases", {"lastupdatedfrom": "2026-01-31T00:00:00Z"},
+     {"lastupdatedfrom": "2026-01-31T00:00:00Z"}),
+    ("/v1/leases", {"lastupdatedfrom": "2026-01-31"}, {"lastupdatedfrom": "2026-01-31"}),
+    ("/v1/leases", {"propertyids": "1, 2"}, {"propertyids": "1,2"}),
+    ("/v1/leases", {"propertyids": 7.0}, {"propertyids": "7"}),
+    ("/v1/leases", {"unitnumber": "12, rear"}, {"unitnumber": "12, rear"}),
+    ("/v1/workorders", {"isbilled": True}, {"isbilled": "true"}),
+    ("/v1/workorders", {"isbilled": "False"}, {"isbilled": "false"}),
+    ("/v1/workorders", {"amountfrom": 10.5}, {"amountfrom": "10.5"}),
+])
+async def test_ordinary_values_are_sent(buildium, path, query, sent):
+    requests = buildium(collection(3))
+    result = await server.get_endpoint(path, query=query)
+    assert result["ok"] is True, result
+    assert {k: requests[0].url.params[k] for k in sent} == sent
+
+
+@pytest.mark.parametrize("value", ["Paid,Unpaid", ["Paid", "Unpaid"]])
+async def test_a_filter_that_takes_one_value_is_given_one(buildium, value):
+    requests = buildium(collection(3))
+    result = await server.get_endpoint("/v1/bills", query={"paidstatus": value})
+    assert result["ok"] is False and requests == [] and "one value" in result["error"]
+    result = await server.get_endpoint("/v1/bills", query={"paidstatus": ["Unpaid"]})
+    assert result["ok"] is True and requests[0].url.params["paidstatus"] == "Unpaid"
+
+
+# -- filters that do not mean what they look like -----------------------------------------
+
+
+async def test_lease_dates_are_explained_where_they_mislead(buildium):
+    """Read as a range, they answered "leases ending in 60 days" with none, of 3."""
+    buildium(collection(0))
+    both = {"leasedatefrom": "2026-12-24", "leasedateto": "2027-02-22"}
+    for flags in ({}, {"all_pages": True}, {"count_only": True}):
+        result = await server.get_endpoint("/v1/leases", query=both, **flags)
+        assert "START" in result["query_note"] and "LeaseToDate" in result["query_note"]
+    result = await server.get_endpoint("/v1/leases", query={"leasedateto": "2027-02-22"})
+    assert "query_note" not in result
+
+
+async def test_a_bills_answer_says_what_it_leaves_out(buildium):
+    """"A vendor's bills last year" was missing the ones not paid yet."""
+    buildium(collection(2))
+    paid = {"frompaiddate": "2025-01-01", "topaiddate": "2025-12-31"}
+    result = await server.get_endpoint("/v1/bills", query={**paid, "vendorid": 5})
+    assert "paidstatus=Unpaid" in result["query_note"]
+    result = await server.get_endpoint("/v1/bills", query={"paidstatus": "Unpaid"})
+    assert "query_note" not in result
 
 
 async def test_one_filter_given_twice_is_refused(buildium):

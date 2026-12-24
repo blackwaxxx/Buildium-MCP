@@ -73,6 +73,17 @@ class DeploymentMode(str, Enum):
         """
         return self is DeploymentMode.PRODUCTION_READONLY_FILES or self.writes_allowed
 
+    @property
+    def label(self) -> str:
+        """What buildium_health calls it."""
+        return {
+            DeploymentMode.SANDBOX: "sandbox",
+            DeploymentMode.PRODUCTION_READONLY: "PRODUCTION (read-only)",
+            DeploymentMode.PRODUCTION_READONLY_FILES:
+                "PRODUCTION (read-only + file downloads)",
+            DeploymentMode.PRODUCTION_WRITE: "PRODUCTION (writes enabled)",
+        }[self]
+
 
 # The one environment variable that selects a deployment mode. There is
 # deliberately exactly one; a test asserts that this module reads no other
@@ -253,14 +264,7 @@ class Config:
 
     @property
     def environment(self) -> str:
-        """Human-readable label for buildium_health."""
-        if self.mode is DeploymentMode.SANDBOX:
-            return "sandbox"
-        if self.mode is DeploymentMode.PRODUCTION_READONLY:
-            return "PRODUCTION (read-only)"
-        if self.mode is DeploymentMode.PRODUCTION_READONLY_FILES:
-            return "PRODUCTION (read-only + file downloads)"
-        return "PRODUCTION (writes enabled)"
+        return self.mode.label
 
     @property
     def download_requests_allowed(self) -> bool:

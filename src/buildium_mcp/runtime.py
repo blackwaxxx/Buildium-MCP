@@ -236,7 +236,7 @@ class StartupStatus:
         return {
             "deployment_mode": self.mode.value,
             "deployment_mode_source": self.mode_source,
-            "environment": _environment_label(self.mode),
+            "environment": self.mode.label,
             "writes_allowed": self.writes_allowed,
             "download_requests_allowed": self.download_requests_allowed,
             "write_mode": self.write_mode,
@@ -249,16 +249,6 @@ class StartupStatus:
             "env_files_searched": [str(p) for p in paths.env_file_candidates()],
             "checks": self.checks,
         }
-
-
-def _environment_label(mode: DeploymentMode) -> str:
-    if mode is DeploymentMode.SANDBOX:
-        return "sandbox"
-    if mode is DeploymentMode.PRODUCTION_READONLY:
-        return "PRODUCTION (read-only)"
-    if mode is DeploymentMode.PRODUCTION_READONLY_FILES:
-        return "PRODUCTION (read-only + file downloads)"
-    return "PRODUCTION (writes enabled)"
 
 
 def startup_status() -> StartupStatus:

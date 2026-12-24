@@ -108,6 +108,13 @@ async def test_ordinary_paths_still_work(production, path, sent):
     assert production == [f"GET {sent}"]
 
 
+async def test_a_method_the_path_does_not_have_is_named_as_the_problem(production_open):
+    result = await server.call_endpoint("DELETE", "/v1/vendors/9", confirm=True)
+    assert result["ok"] is False and production_open == []
+    assert "no DELETE" in result["error"] and "GET, PUT" in result["error"]
+    assert "plain number" not in result["error"]
+
+
 def test_a_literal_segment_is_not_mistaken_for_an_id(index):
     """/images/order was described as /images/{imageId}, a different contract."""
     endpoint, _ = index.resolve_path("PUT", "/v1/rentals/5/images/order")
@@ -403,7 +410,7 @@ def test_describe_states_limits_the_spec_leaves_out(index, path, words):
 
 
 def test_describe_stays_quiet_without_a_known_limit(index):
-    assert "notes" not in index.describe("GET", "/v1/leases")
+    assert "notes" not in index.describe("GET", "/v1/vendors")
     assert "notes" not in index.describe("POST", "/v1/bills")
 
 
@@ -439,6 +446,7 @@ def test_known_limits_name_real_endpoints(index):
     ("chart of accounts", "/v1/glaccounts", 3),
     ("unpaid bills", "/v1/bills", 2),
     ("overdue bills", "/v1/bills", 2),
+    ("gl activity for a property", "/v1/generalledger/transactions", 4),
     ("property photos", "/v1/rentals/{propertyId}/images", 3),
     ("outstanding balances", "/v1/leases/outstandingbalances", 3),
 ])

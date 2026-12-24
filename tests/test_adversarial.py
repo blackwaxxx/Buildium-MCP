@@ -422,6 +422,47 @@ async def test_a_web_page_is_not_an_answer(start, flags):
     assert (await server.get_rental(1))["ok"] is False
 
 
+def _raise(kind):
+    def reply(request):
+        raise kind("", request=request)
+    return reply
+
+
+async def test_a_write_that_got_no_answer_may_have_happened(start):
+    """str(ReadTimeout) is empty, and a retry can post a charge twice."""
+    charge = ("POST", "/v1/leases/5/charges")
+    start(production=False, reply=_raise(httpx.ReadTimeout))
+    result = await server.call_endpoint(*charge, body={})
+    assert "ReadTimeout" in result["error"] and "may have gone through" in result["error"]
+    assert "may have gone through" not in (await server.get_endpoint("/v1/leases"))["error"]
+
+    start(production=False, reply=_raise(httpx.ConnectError))
+    result = await server.call_endpoint(*charge, body={})
+    assert "ConnectError" in result["error"] and "was not sent" in result["error"]
+
+    for reply in (httpx.Response(503, text="x"), httpx.Response(200, text="<html>Down</html>")):
+        start(production=False, reply=lambda r, reply=reply: reply)
+        result = await server.call_endpoint(*charge, body={})
+        assert result["ok"] is False and "may have gone through" in result["error"]
+
+
+async def test_every_record_a_create_returns_is_ours(start):
+    """The spec says a new charge is answered with a list."""
+    sent = start(production=False, reply=lambda r: httpx.Response(201, json=[{"Id": 7}, {"Id": 8}]))
+    await server.call_endpoint("POST", "/v1/leases/5/charges", body={})
+    assert server.created_fixtures()["created"] == {"/v1/leases/5/charges": ["7", "8"]}
+    result = await server.call_endpoint("PUT", "/v1/leases/5/charges/7", body={})
+    assert result["ok"] is True and len(sent) == 2
+
+
+async def test_a_part_of_our_record_is_refused_for_the_real_reason(start):
+    start(production=False)
+    await server.call_endpoint("POST", "/v1/rentals/units", body={"UnitNumber": "1"})
+    result = await server.call_endpoint("PUT", "/v1/rentals/units/9/amenities", body={})
+    assert result["ok"] is False and "this process did not" not in result["error"]
+    assert "part of a record" in result["error"]
+
+
 async def test_an_error_reply_with_an_odd_message_is_an_error_result(start):
     start(production=False, reply=lambda r: httpx.Response(422, json={"UserMessage": {"a": 1}}))
     result = await server.get_endpoint("/v1/rentals")

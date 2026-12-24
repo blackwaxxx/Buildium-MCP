@@ -122,7 +122,9 @@ def list_result(
     end = offset + len(items)
     if total is not None and items and total < end:
         total = None  # contradicted by the records already here
-    has_more = end < total if total is not None else bool(items) and len(items) == limit
+    # An empty page has nothing after it, whatever a total says: it gives no
+    # offset to go on from but its own, and a caller would loop.
+    has_more = bool(items) and (end < total if total is not None else len(items) == limit)
     real, fixtures = split_fixtures(items, fixture_prefix)
     kept = real if exclude_fixtures else items
 
@@ -132,8 +134,7 @@ def list_result(
         "limit": limit,
         "offset": offset,
         "has_more": has_more,
-        # Never this page's own offset, which would have a caller loop.
-        "next_offset": end if has_more and items else None,
+        "next_offset": end if has_more else None,
     }
     # Buildium's total includes fixtures, so beside a count without them it
     # would mislead.

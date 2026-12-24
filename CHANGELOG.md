@@ -55,6 +55,12 @@
 - `buildium_search_endpoints` finds "late fees", "eviction", "who owes rent",
   "lease ledger" and the like: it folds plurals, knows common synonyms, looks at
   the fields an endpoint returns, and weighs rare words above common ones.
+- A write that got no answer, a server error or a web page back says that it may
+  have gone through, so that a charge is not posted twice. A timeout is named;
+  its message was blank.
+- Records created by an endpoint that answers with a list, such as a lease charge,
+  can be updated and deleted in `fixtures` mode.
+- Asking for a method a path does not have names those it does.
 - `/v1/rentals/{propertyId}/images/order` was described as the image whose ID is
   "order".
 - The live test scripts refuse to run against anything but the sandbox, and
@@ -71,7 +77,13 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   A parameter or listed value the endpoint does not have is now refused, with
   the valid ones, and names are sent in the case Buildium reads. So is an empty
   filter: `propertyids: []`, from a lookup that found nothing, was no filter at
-  all.
+  all. And so is a value of the wrong kind: `leasedateto=soon` returned every
+  lease. Dates are written `2026-01-31`.
+- Two filters that do not mean what they look like now come with a `query_note` in
+  the result, and a note in `buildium_describe_endpoint`. `leasedatefrom` and
+  `leasedateto` on `/v1/leases` are a start date and an end date, not a range, so
+  "leases ending in the next 60 days" came back empty. `/v1/bills` returns only
+  bills paid between its dates, leaving out unpaid ones.
 - A collection that changed while its pages were being read was called complete.
   `complete` is now false when Buildium's total moves between pages, and
   `truncation_note` says why.

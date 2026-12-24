@@ -22,6 +22,7 @@ import httpx
 
 from . import __version__, paths
 from .config import (
+    SAFE_METHODS,
     Config,
     DeploymentMode,
     is_download_request_path,
@@ -115,10 +116,9 @@ class ReadOnlyTransportGuard(httpx.AsyncBaseTransport):
 class BuildiumError(RuntimeError):
     """An API error already translated into something actionable."""
 
-    def __init__(self, message: str, *, status: int | None = None, payload: Any = None):
+    def __init__(self, message: str, *, status: int | None = None):
         super().__init__(message)
         self.status = status
-        self.payload = payload
 
 
 @dataclass
@@ -211,10 +211,11 @@ class BuildiumClient:
         _refuse_elsewhere(request, frozenset({self.config.host}))
 
     @staticmethod
-    def not_json(path: str, status: int) -> BuildiumError:
+    def not_json(path: str, status: int, method: str = "GET") -> BuildiumError:
         return BuildiumError(
-            f"GET {path} was answered with a page or text instead of data. Buildium may "
-            "be down for maintenance; try again later.", status=status)
+            f"{method} {path} was answered with a page or text instead of data. Buildium "
+            "may be down for maintenance; try again later."
+            + _outcome_unknown(method, path), status=status)
 
     def scrub(self, text: str) -> str:
         """Take the credentials out of text that is about to leave the process.
@@ -299,9 +300,14 @@ class BuildiumClient:
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 )
+                # The type, because a timeout has no text of its own.
+                reason = f"{type(exc).__name__} {self.scrub(str(exc))}".strip()
+                after = (" It was not sent." if isinstance(
+                    exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                    else _outcome_unknown(method, path))
                 raise BuildiumError(
-                    f"Network error calling {method} {path}: {self.scrub(str(exc))}. "
-                    "Check connectivity and that the base URL is reachable."
+                    f"Network error calling {method} {path}: {reason}. Check "
+                    f"connectivity and that the base URL is reachable.{after}"
                 ) from exc
 
             elapsed_ms = round((time.monotonic() - started) * 1000)
@@ -331,8 +337,7 @@ class BuildiumClient:
             if resp.status_code >= 300:
                 error = self._translate(resp.status_code, data, method, path)
                 # A reply can quote the header it objects to.
-                raise BuildiumError(self.scrub(str(error)), status=error.status,
-                                    payload=error.payload)
+                raise BuildiumError(self.scrub(str(error)), status=error.status)
 
             return Response(
                 status=resp.status_code,
@@ -528,7 +533,6 @@ class BuildiumClient:
                 f"POST {request_path} returned no UploadUrl, so there is nowhere "
                 f"to send the bytes. Response keys: {sorted(data)}",
                 status=ticket.status,
-                payload=data,
             )
         signed_headers = {k: str(v) for k, v in (data.get("Headers") or {}).items()}
         resp = await self._transfer("PUT", upload_url, "upload", request_path,
@@ -564,7 +568,6 @@ class BuildiumClient:
                 f"POST {request_path} returned no DownloadUrl. "
                 f"Response keys: {sorted(data)}",
                 status=ticket.status,
-                payload=data,
             )
         resp = await self._transfer("GET", url, "download", request_path,
                                     follow_redirects=True)
@@ -605,7 +608,6 @@ class BuildiumClient:
                 "environment — sandbox keys do not work against production and "
                 "vice versa.",
                 status=status,
-                payload=data,
             )
         if status == 403:
             return BuildiumError(
@@ -614,14 +616,12 @@ class BuildiumClient:
                 "Buildium under Settings -> Developer Tools -> (your key) -> "
                 f"resource permissions. {detail}",
                 status=status,
-                payload=data,
             )
         if status == 404:
             return BuildiumError(
                 f"{base}: not found. Either the record does not exist or the "
                 f"path is wrong — use buildium_search_endpoints to confirm. {detail}",
                 status=status,
-                payload=data,
             )
         if status in (400, 422):
             hint = KNOWN_REQUIRED_HINTS.get(path, "")
@@ -633,22 +633,27 @@ class BuildiumClient:
                 f"{base}: request validation failed. {detail}{hint_text} "
                 "Call buildium_describe_endpoint to see required fields and types.",
                 status=status,
-                payload=data,
             )
         if status == 429:
             return BuildiumError(
                 f"{base}: rate limited and retries exhausted. Back off and retry.",
                 status=status,
-                payload=data,
             )
         if status >= 500:
             return BuildiumError(
                 f"{base}: Buildium server error. This is upstream, not a problem "
-                f"with the request. {detail}",
+                f"with the request. {detail}{_outcome_unknown(method, path)}",
                 status=status,
-                payload=data,
             )
-        return BuildiumError(f"{base}. {detail}", status=status, payload=data)
+        return BuildiumError(f"{base}. {detail}", status=status)
+
+
+def _outcome_unknown(method: str, path: str) -> str:
+    """What to say after a write that got no proper answer. Repeated blindly, a
+    charge that did go through is posted twice."""
+    if method in SAFE_METHODS or is_download_request_path(path):
+        return ""
+    return " It may have gone through: check before sending it again."
 
 
 def _finite(text: str) -> float | None:

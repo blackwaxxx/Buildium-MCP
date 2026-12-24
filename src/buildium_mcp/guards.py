@@ -376,6 +376,12 @@ def check_write(
         return
 
     # PUT / PATCH / DELETE must target something we created this run.
+    if not path.rsplit("/", 1)[-1].isdigit():
+        raise GuardViolation(
+            f"{method} {path} refused in 'fixtures' mode: it changes part of a record, "
+            "and this mode only updates or deletes whole ones, so that what it touched "
+            f"can be tracked. {_OPEN_HINT} to use it."
+        )
     if not tracker.owns(path):
         raise GuardViolation(
             f"{method} {path} refused in 'fixtures' mode: this process did not "

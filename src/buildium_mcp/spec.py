@@ -13,7 +13,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,7 @@ _STOPWORDS = frozenset(
 # Words people use for things Buildium calls something else. Keys are stemmed;
 # each value is one or more words that must all describe the endpoint.
 _SYNONYMS: dict[str, tuple[str, ...]] = {
+    "activity": ("transaction",),
     "arrear": ("outstanding balance",),
     "chart": ("gl account",),
     "debt": ("outstanding balance",),
@@ -49,6 +50,7 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "delinquent": ("outstanding balance",),
     "document": ("file",),
     "fee": ("charge",),
+    "gl": ("general ledger",),
     "invoice": ("bill",),
     "landlord": ("owner",),
     "ledger": ("transaction",),
@@ -125,6 +127,50 @@ def _flatten_all_of(node: dict[str, Any]) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class QueryParam:
+    """One query parameter, as the spec declares it."""
+
+    kind: str | None = None         # integer, number, boolean, date, date-time, string
+    many: bool = False              # several values, separated by commas
+    values: tuple[str, ...] = ()    # the only ones accepted, if listed
+
+    @property
+    def expects(self) -> str:
+        if self.values:
+            return f"one of {', '.join(self.values)}"
+        return {
+            "integer": "a whole number", "number": "a number", "boolean": "true or false",
+            "date": "a date like 2026-01-31",
+            "date-time": "a date or time like 2026-01-31 or 2026-01-31T00:00:00Z",
+        }.get(self.kind or "", "a value")
+
+    def read(self, value: Any) -> str | None:
+        """`value` as text Buildium will understand, or None if there is none."""
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)  # some JSON clients write 50 as 50.0
+        text = str(value).strip()
+        if self.values:
+            return {v.lower(): v for v in self.values}.get(text.lower())
+        if self.kind == "boolean":
+            return text.lower() if text.lower() in ("true", "false") else None
+        if self.kind in ("integer", "number"):
+            digits = r"-?[0-9]{1,18}" + (r"(\.[0-9]+)?" if self.kind == "number" else "")
+            return text if re.fullmatch(digits, text) else None
+        if self.kind in ("date", "date-time"):
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d([T ][0-9:.]+(Z|[+-]\d\d:?\d\d)?)?", text):
+                return None
+            try:
+                datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            return text
+        return str(value)
+
+
+_PAGING = QueryParam(kind="integer")
+
+
+@dataclass(frozen=True)
 class Endpoint:
     method: str
     path: str
@@ -135,11 +181,8 @@ class Endpoint:
     deprecated: bool = False
     # Path parameters that are words rather than numeric IDs.
     text_params: frozenset[str] = frozenset()
-    # Query parameters by name, with the values each accepts, if listed.
-    query_params: dict[str, tuple[str, ...]] = field(
+    query_params: dict[str, QueryParam] = field(
         repr=False, compare=False, default_factory=dict)
-    # Those that take several values, separated by commas.
-    list_params: frozenset[str] = frozenset()
     _path_tokens: frozenset[str] = field(repr=False, default=frozenset())
     _search_tokens: frozenset[str] = field(repr=False, default=frozenset())
     _field_tokens: frozenset[str] = field(repr=False, default=frozenset())
@@ -240,13 +283,9 @@ class SpecIndex:
                         and self._follow(p.get("schema") or {}).get("type") == "string"
                     ),
                     query_params={
-                        p["name"]: self._enum(p.get("schema") or {})
+                        p["name"]: self._query_param(p.get("schema") or {})
                         for p in params if p.get("in") == "query"
                     },
-                    list_params=frozenset(
-                        p["name"] for p in params if p.get("in") == "query"
-                        and self._follow(p.get("schema") or {}).get("type") == "array"
-                    ),
                     _path_tokens=frozenset(map(_stem, _tokenize(path))),
                     _search_tokens=tokens,
                     _field_tokens=frozenset(self._property_tokens(
@@ -268,6 +307,10 @@ class SpecIndex:
 
     def get(self, method: str, path: str) -> Endpoint | None:
         return self._by_key.get(f"{method.upper()} {path}")
+
+    def methods_at(self, path: str) -> list[str]:
+        """The methods this path does have."""
+        return [m.upper() for m in HTTP_METHODS if self.resolve_path(m, path)]
 
     def resolve_path(self, method: str, path: str) -> tuple[Endpoint, str] | None:
         """Resolve a caller-supplied path to (spec endpoint, concrete request path).
@@ -312,10 +355,14 @@ class SpecIndex:
 
     # -- query parameters --------------------------------------------------
 
-    def _enum(self, schema: dict[str, Any]) -> tuple[str, ...]:
+    def _query_param(self, schema: dict[str, Any]) -> QueryParam:
         schema = self._follow(schema)
-        values = schema.get("enum") or self._follow(schema.get("items") or {}).get("enum")
-        return tuple(str(v) for v in values or ())
+        many = schema.get("type") == "array"
+        item = self._follow(schema.get("items") or {}) if many else schema
+        kind = item.get("format") if item.get("format") in ("date", "date-time") \
+            else item.get("type")
+        return QueryParam(kind=kind, many=many,
+                          values=tuple(str(v) for v in item.get("enum") or ()))
 
     @staticmethod
     def check_query(
@@ -325,14 +372,13 @@ class SpecIndex:
 
         Buildium ignores a parameter it does not know, and returns everything:
         asked for leaseids=5 it sent all 240 leases, and for LeaseStatuses, in
-        that case, the same. A value outside the listed ones is ignored too, or
-        matches nothing. None of that is visible in the reply.
+        that case, the same. It ignores most values it cannot read too, such as
+        leasedateto=soon. None of that is visible in the reply.
         """
-        names = {name.lower(): name for name in ep.query_params}
-        # Harmless where they are not declared: such an endpoint returns
+        # Paging is harmless where it is not declared: such an endpoint returns
         # everything, and is reported as doing so.
-        names.setdefault("limit", "limit")
-        names.setdefault("offset", "offset")
+        params = {"limit": _PAGING, "offset": _PAGING, **ep.query_params}
+        names = {name.lower(): name for name in params}
         clean: dict[str, Any] = {}
         for given, value in (query or {}).items():
             if value is None:
@@ -346,37 +392,31 @@ class SpecIndex:
                             f"{ignores}. Parameters: {valid}.")
             if name in clean:
                 return {}, f"{name!r} is given more than once, in different cases."
+
+            param = params[name]
             is_list = isinstance(value, (list, tuple))
-            if is_list:
-                values = list(value)
-            elif name in ep.list_params or ep.query_params.get(name):
-                values = str(value).split(",")
-            else:
-                values = [value]  # a comma in a name is part of the name
-            if not values or any(v is None or not str(v).strip() for v in values):
+            items = list(value) if is_list else (
+                # A comma in a tenant's name is part of the name.
+                str(value).split(",") if isinstance(value, str)
+                and (param.many or param.values) else [value])
+            if not items or any(v is None or not str(v).strip() for v in items):
                 return {}, (f"{name!r} is empty, or has an empty item. Buildium treats "
                             "that as no filter and returns everything. If a lookup found "
                             "nothing to filter by, the answer is none; otherwise leave "
                             "it out.")
-            if name in ("limit", "offset") and isinstance(value, float) \
-                    and value.is_integer():
-                value = int(value)
-            if name in ("limit", "offset") and not (
-                    re.fullmatch(r"[0-9]{1,9}", str(value).strip())
-                    and int(value) >= (name == "limit")):
-                return {}, (f"{name!r} must be a whole number, "
-                            f"{'1' if name == 'limit' else '0'} or more, not {value!r}.")
-            spelled = {a.lower(): a for a in ep.query_params.get(name) or ()}
-            if spelled:
-                for item in values:
-                    if str(item).strip().lower() not in spelled:
-                        return {}, (f"{item!r} is not a value {name!r} accepts on "
-                                    f"{ep.key}. Buildium would ignore it or match "
-                                    "nothing, without saying so. Values: "
-                                    f"{', '.join(spelled.values())}.")
-                values = [spelled[str(item).strip().lower()] for item in values]
-                value = values if is_list else ",".join(values)
-            clean[name] = value
+            if len(items) > 1 and not param.many:
+                return {}, (f"{name!r} takes one value on {ep.key}, not {len(items)}. "
+                            "Make one call for each.")
+            read = [param.read(item) for item in items]
+            if None in read:
+                bad = items[read.index(None)]
+                return {}, (f"{bad!r} is not {param.expects}, which {name!r} needs on "
+                            f"{ep.key}. Buildium would ignore it or match nothing, "
+                            "without saying so.")
+            if name == "limit" and int(read[0]) < 1 or name == "offset" and int(read[0]) < 0:
+                return {}, (f"{name!r} must be {'1' if name == 'limit' else '0'} or more, "
+                            f"not {value!r}.")
+            clean[name] = read if is_list and param.many else ",".join(read)
         return clean, None
 
     # -- body fields -------------------------------------------------------

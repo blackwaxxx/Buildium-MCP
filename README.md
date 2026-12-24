@@ -354,7 +354,8 @@ Buildium ignores a query parameter it does not know and returns everything, and
 it knows them only in lower case. So `buildium_get` and `buildium_call_endpoint`
 check `query` against the endpoint's declared parameters and listed values. They
 correct the case of a name, and refuse one the endpoint does not have, naming
-those it does. `buildium_describe_endpoint` lists them too.
+those it does. They also refuse an empty filter, and a value of the wrong kind:
+dates are written `2026-01-31`. `buildium_describe_endpoint` lists them too.
 
 ### Files
 

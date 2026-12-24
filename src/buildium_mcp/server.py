@@ -28,6 +28,7 @@ from .banner import configure_logging, emit_banner
 from .client import BuildiumError, Scan
 from .config import is_download_request_path, is_upload_request_path
 from .guards import GuardViolation, check_write
+from .hints import query_note
 from .runtime import (
     Runtime,
     StartupError,
@@ -35,7 +36,7 @@ from .runtime import (
     get_runtime,
     startup_status,
 )
-from .spec import HTTP_METHODS
+from .spec import HTTP_METHODS, Endpoint
 from .shaping import (
     is_fixture as _is_fixture,
     list_result as _list_result,
@@ -352,6 +353,11 @@ async def _call(
     """What buildium_get and buildium_call_endpoint share: spec lookup, the
     write guard, pagination, and fixture tracking."""
     resolved = rt.index.resolve_path(method, path)
+    others = rt.index.methods_at(path) if resolved is None else []
+    if others:
+        return {"ok": False,
+                "error": f"Buildium has no {method.upper()} for {path}; it has "
+                         f"{', '.join(others)}."}
     if resolved is None or "{" in resolved[1]:
         return {
             "ok": False,
@@ -374,14 +380,28 @@ async def _call(
     query, problem = rt.index.check_query(endpoint, query)
     if problem:
         return _err(InvalidArgument(problem))
+    result = await _send(rt, endpoint, method.upper(), request_path, query, body, fields,
+                         all_pages=all_pages, count_only=count_only)
+    note = query_note(method, endpoint.path, query)
+    if note and result["ok"]:
+        result["query_note"] = note
+    return result
+
+
+async def _send(
+    rt: Runtime, endpoint: Endpoint, method: str, request_path: str,
+    query: dict[str, Any], body: Any, fields: list[str] | None, *,
+    all_pages: bool, count_only: bool,
+) -> dict[str, Any]:
+    """The request itself, once everything about it has been checked."""
     # Where the spec declares no offset there are no pages to follow.
     pages = "offset" in endpoint.query_params
 
-    if (all_pages or count_only) and method.upper() != "GET":
+    if (all_pages or count_only) and method != "GET":
         flag = "count_only" if count_only else "all_pages"
         return {"ok": False,
                 "error": f"{flag} applies to GET only; "
-                         f"{method.upper()} returns a single result."}
+                         f"{method} returns a single result."}
 
     if count_only:
         return await _count_all(rt, request_path, query, pages=pages)
@@ -389,7 +409,7 @@ async def _call(
     if all_pages:
         try:
             scan = await rt.client.scan(
-                request_path, query, start=_query_int(query, "offset", 0), pages=pages,
+                request_path, query, start=int(query.get("offset", 0)), pages=pages,
                 max_records=MAX_AUTO_RECORDS)
         except BuildiumError as exc:
             return _err(exc)
@@ -405,18 +425,23 @@ async def _call(
         return _err(exc)
 
     # Remember anything we created so updates/deletes on it are permitted later.
-    if method.upper() == "POST" and isinstance(resp.data, dict):
-        rt.tracker.record(request_path, resp.data.get("Id"), body)
+    # Some creates, a lease charge among them, are answered with a list.
+    if method == "POST":
+        for made in resp.data if isinstance(resp.data, list) else [resp.data]:
+            if isinstance(made, dict):
+                rt.tracker.record(request_path, made.get("Id"), body)
 
-    if method.upper() == "GET" and isinstance(resp.data, str):
-        return _err(rt.client.not_json(request_path, resp.status))
+    # A web page is no answer to anything. Other text is not one to a read; to a
+    # write it is a reply that could not be parsed, and the write happened.
+    if isinstance(resp.data, str) and (method == "GET" or resp.data.lstrip().startswith("<")):
+        return _err(rt.client.not_json(request_path, resp.status, method))
 
     # A list is one page of a collection. Say so, or 50 of 240 leases reads as
     # all of them.
-    if method.upper() == "GET" and isinstance(resp.data, list):
+    if method == "GET" and isinstance(resp.data, list):
         if pages or resp.total is not None:
-            page = _list_result(resp.data, _query_int(query, "limit", DEFAULT_PAGE_SIZE),
-                                _query_int(query, "offset", 0), fields, total=resp.total)
+            page = _list_result(resp.data, int(query.get("limit", DEFAULT_PAGE_SIZE)),
+                                int(query.get("offset", 0)), fields, total=resp.total)
         else:
             everything = len(resp.data)
             page = _list_result(resp.data, everything, 0, fields, total=everything)
@@ -427,17 +452,6 @@ async def _call(
 
 # What Buildium returns when a request names no limit.
 DEFAULT_PAGE_SIZE = 50
-
-
-def _query_int(query: dict[str, Any] | None, name: str, default: int) -> int:
-    """An integer the caller put in the query string, whatever its case."""
-    for key, value in (query or {}).items():
-        if key.lower() == name:
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return default
-    return default
 
 
 @mcp.tool(name="buildium_created_fixtures", annotations=LOCAL_ONLY)
@@ -918,7 +932,8 @@ async def list_leases(property_id: PropertyId = None,
     """List leases.
 
     Each row already carries the rent terms under `AccountDetails` (including
-    `AccountDetails.Rent`, the recurring monthly amount) and the lease dates.
+    `AccountDetails.Rent`, the current rent for one rent cycle, usually a
+    month) and the lease dates: for leases ending soon, read LeaseToDate here.
     You do NOT need to open the transaction ledger to read a lease's rent —
     buildium_list_lease_transactions is for actual posted charges and payments,
     which is a different question.
