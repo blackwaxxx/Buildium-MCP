@@ -594,7 +594,7 @@ class BuildiumClient:
             else:
                 detail = user_msg
         elif data:
-            detail = str(data)[:400]
+            detail = self.scrub(str(data))[:400]  # scrubbed whole, then cut
 
         base = f"{method} {path} failed with HTTP {status}"
 

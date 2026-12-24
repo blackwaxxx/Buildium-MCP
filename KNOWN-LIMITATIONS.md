@@ -48,8 +48,9 @@ In the sandbox it may be any record, because the data is disposable.
 carries the `UnitId` of an existing unit; an upload to `/v1/files/uploads`
 carries the `EntityId` it attaches to. Those references are everywhere in
 Buildium's write bodies (units, properties, GL accounts, vendors), and most
-point at records no test would ever create, so they are not checked: a new
-tenant can name a live lease, say. In
+point at records no test would ever create, so they are not checked. A new
+tenant can name a live lease, and a prefixed lease that names live tenants and
+a rent will have rent charged to it. In
 production, a prefixed lease can therefore be created on a real unit, and a
 prefixed file attached to a real record. Fixtures mode is a guard against
 *accidental* damage, not an authorization system. For real work in production

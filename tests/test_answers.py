@@ -340,6 +340,13 @@ async def test_a_total_the_records_contradict_is_not_reported(buildium):
     assert "total_count" not in await server.list_leases(all_pages=True)
 
 
+async def test_a_whole_number_written_as_a_decimal_is_a_whole_number(buildium):
+    """Some JSON clients write 50 as 50.0."""
+    requests = buildium(collection(240))
+    result = await server.get_endpoint("/v1/leases", query={"limit": 100.0, "offset": 0.0})
+    assert result["limit"] == 100 and requests[0].url.params["limit"] == "100"
+
+
 async def test_a_comma_in_free_text_is_text(buildium):
     requests = buildium(collection(3))
     result = await server.get_endpoint("/v1/leases", query={"tenantname": "Smith,"})

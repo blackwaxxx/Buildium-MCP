@@ -300,12 +300,13 @@ async def test_a_network_error_never_quotes_a_credential(start):
 
 @pytest.mark.parametrize("reply", [
     lambda: httpx.Response(500, text="bad key SECRETVALUE1"),
+    lambda: httpx.Response(500, text="x" * 392 + "SECRETVALUE1"),
     lambda: httpx.Response(400, json={"UserMessage": "bad key SECRETVALUE1"}),
 ])
 async def test_an_error_reply_that_echoes_a_credential_is_scrubbed(start, reply):
     start(production=False, reply=lambda r: reply(), BUILDIUM_CLIENT_SECRET="SECRETVALUE1")
     result = await server.get_endpoint("/v1/rentals")
-    assert result["ok"] is False and "SECRETVALUE1" not in result["error"]
+    assert result["ok"] is False and "SECRETV" not in result["error"]
 
 
 async def test_a_credential_is_found_in_the_log_however_it_is_escaped(start):
@@ -320,7 +321,8 @@ async def test_a_credential_is_found_in_the_log_however_it_is_escaped(start):
 
 @pytest.mark.parametrize("url", [
     "https://me:hunter2@api.buildium.com", "https://me:hun/hunter2@api.buildium.com",
-    "me:hunter2@api.buildium.com", "https:/me:hunter2@api.buildium.com",
+    "https://me:hunter2/x@api.buildium.com", "https://me:hunter2?x@api.buildium.com",
+    "https://me:hunter2#x@api.buildium.com", "me:hunter2@api.buildium.com", "https:/me:hunter2@api.buildium.com",
     "https:\\\\me:hunter2@api.buildium.com",
 ])
 def test_a_password_in_the_base_url_is_not_repeated(monkeypatch, url):

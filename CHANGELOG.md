@@ -13,8 +13,8 @@
   endpoint does not declare is refused there, which also stops a key spelled
   `Tenants[0]` or `firstname` from passing for a name. A name given as a number
   or as "" is refused rather than skipped, a record with a name of its own must
-  carry the prefix there. An update, on the sandbox too, may not rename a record
-  out of the prefix, and a `PUT` that leaves the name out is refused.
+  carry the prefix there, and a `PUT` that leaves the name out is refused. An
+  update may not rename a record out of the prefix, on the sandbox either.
 - `fixtures` mode sends nothing to real people from a live account. Emails and
   announcements are refused, and so is any body with a switch that would do it
   (`SendWelcomeEmail`, `SendEmailReceipt`, `ShareWithRentalOwners` and the like)

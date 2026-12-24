@@ -358,6 +358,9 @@ class SpecIndex:
                             "that as no filter and returns everything. If a lookup found "
                             "nothing to filter by, the answer is none; otherwise leave "
                             "it out.")
+            if name in ("limit", "offset") and isinstance(value, float) \
+                    and value.is_integer():
+                value = int(value)
             if name in ("limit", "offset") and not (
                     re.fullmatch(r"[0-9]{1,9}", str(value).strip())
                     and int(value) >= (name == "limit")):

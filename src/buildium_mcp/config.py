@@ -337,7 +337,6 @@ def _check_host(host: str, mode: DeploymentMode) -> None:
             "production BUILDIUM_BASE_URL; neither alone is enough."
         )
 
-    host = host.rpartition("@")[2]
     raise ConfigError(
         f"Refusing to start against unrecognized host {host!r}. "
         f"Approved hosts: {', '.join(sorted(SANDBOX_HOSTS | PRODUCTION_HOSTS))}. "
@@ -401,15 +400,22 @@ def load_config(env_files_loaded: list[str] | None = None) -> Config:
     if base_url.endswith("/v1"):
         base_url = base_url[:-3]
 
+    # Before parsing: a / or ? in the password would end the host early, and put
+    # what came before it in the messages below.
+    if "@" in base_url:
+        raise ConfigError("BUILDIUM_BASE_URL has an @ in it. It takes only the address, "
+                          "https://api.buildium.com or https://apisandbox.buildium.com; "
+                          "the ID and secret have their own variables.")
+
     host = urlparse(base_url).netloc.lower()
     if not host:
-        raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {without_userinfo(base_url)!r}. "
+        raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {base_url!r}. "
                           "It must start with https://.")
     # Every request carries the client secret in a header. The client checks this
     # again on each one.
     if urlparse(base_url).scheme != "https":
         raise ConfigError(
-            f"BUILDIUM_BASE_URL must start with https://, not {without_userinfo(base_url)!r}: "
+            f"BUILDIUM_BASE_URL must start with https://, not {base_url!r}: "
             "anything else would send the client secret unencrypted."
         )
 
