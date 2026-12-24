@@ -37,8 +37,10 @@ from .config import (
     load_config,
     load_env_files,
     parse_deployment_mode,
+    without_userinfo,
+    write_mode,
 )
-from .guards import FixtureTracker, write_mode
+from .guards import FixtureTracker
 from .spec import SpecIndex, load_index
 
 
@@ -76,12 +78,22 @@ _index: SpecIndex | None = None
 _index_error: StartupError | None = None
 _runtime: Runtime | None = None
 _runtime_error: StartupError | None = None
+_env_files: list[str] | None = None
 
 
 def reset() -> None:
     """Drop every memoized stage. Tests only."""
-    global _index, _index_error, _runtime, _runtime_error
-    _index = _index_error = _runtime = _runtime_error = None
+    global _index, _index_error, _runtime, _runtime_error, _env_files
+    _index = _index_error = _runtime = _runtime_error = _env_files = None
+
+
+def _load_env_files() -> list[str]:
+    """Read the .env files, once. buildium_health asks for the status on every
+    call, and must not be a way to change the configuration."""
+    global _env_files
+    if _env_files is None:
+        _env_files = load_env_files()
+    return _env_files
 
 
 def get_index() -> SpecIndex:
@@ -129,7 +141,7 @@ def get_runtime() -> Runtime:
     try:
         index = get_index()
         try:
-            config = load_config()
+            config = load_config(_load_env_files())
         except ConfigError as exc:
             raise StartupError(
                 str(exc),
@@ -264,7 +276,7 @@ def startup_status() -> StartupStatus:
     # was configured read-only and then failed to start called itself a
     # writable sandbox. A file that cannot be read is reported by get_runtime.
     try:
-        env_files = tuple(load_env_files())
+        env_files = tuple(_load_env_files())
     except Exception:
         env_files = ()
 
@@ -302,7 +314,8 @@ def startup_status() -> StartupStatus:
         return StartupStatus(
             mode=mode, mode_source=mode_source, ok=False, stage=exc.stage,
             error=str(exc), remedy=exc.remedy, checks=checks,
-            base_url=os.getenv("BUILDIUM_BASE_URL"), spec_path=str(spec_path),
+            base_url=without_userinfo(os.getenv("BUILDIUM_BASE_URL") or "") or None,
+            spec_path=str(spec_path),
             operations=operations, run_log=str(run_log) if run_log else None,
             log_dir_error=log_dir_error, env_files_loaded=env_files,
             write_mode=write_mode(), writes_allowed=mode.writes_allowed,
@@ -319,6 +332,6 @@ def startup_status() -> StartupStatus:
         run_log=str(config.run_log) if config.run_log else None,
         log_dir_error=config.log_dir_error,
         env_files_loaded=config.env_files_loaded,
-        write_mode=write_mode(), writes_allowed=config.writes_allowed,
+        write_mode=config.write_mode, writes_allowed=config.writes_allowed,
         download_requests_allowed=config.download_requests_allowed,
     )

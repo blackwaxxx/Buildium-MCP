@@ -79,6 +79,7 @@ async def test_a_disguised_id_never_reaches_buildium(production, lease):
         "POST", f"/v1/leases/{lease}/renewals",
         body={"Tenants": [{"FirstName": f"{PREFIX}x"}]})
     assert result["ok"] is False and production == []
+    assert "plain number" in result["error"]
 
 
 @pytest.mark.parametrize("lease", DISGUISED)
@@ -145,6 +146,13 @@ async def test_an_invented_name_does_not_make_a_record_identifiable(production, 
     body = {"Date": "2026-01-01", "Memo": "m", "Lines": [], **extra}
     result = await server.call_endpoint("POST", "/v1/generalledger/journalentries", body=body)
     assert result["ok"] is False and production == []
+    assert "is not a field" in result["error"]
+
+
+async def test_a_create_with_nothing_to_carry_the_prefix_is_refused(production):
+    result = await server.call_endpoint(
+        "POST", "/v1/generalledger/journalentries", body={"Date": "2026-01-01", "Lines": []})
+    assert result["ok"] is False and production == []
     assert "no name field" in result["error"]
 
 
@@ -168,6 +176,15 @@ async def test_a_name_is_checked_in_any_case(production, body):
     """JSON binding commonly ignores case, so "name" may set Name."""
     result = await server.call_endpoint("POST", "/v1/vendors/categories", body=body)
     assert result["ok"] is False and production == []
+    assert "is not a field" in result["error"]
+
+
+@pytest.mark.parametrize("body", [
+    {"Name": f"{PREFIX}x", "name": "Real category"}, {"NAME": "Real category"}])
+async def test_the_sandbox_checks_a_name_in_any_case(sandbox, body):
+    result = await server.call_endpoint("POST", "/v1/vendors/categories", body=body)
+    assert result["ok"] is False and sandbox == []
+    assert "must start with" in result["error"]
 
 
 async def test_nameless_creates_are_still_allowed_in_the_sandbox(sandbox):
@@ -417,6 +434,11 @@ def test_known_limits_name_real_endpoints(index):
     ("gl accounts", "/v1/glaccounts", 3),
     ("move out", "/v1/leases/{leaseId}/moveouts", 3),
     ("bank account", "/v1/bankaccounts", 4),
+    ("pay a bill", "/v1/bills/payments", 3),
+    ("write a check", "/v1/bankaccounts/{bankAccountId}/checks", 3),
+    ("chart of accounts", "/v1/glaccounts", 3),
+    ("unpaid bills", "/v1/bills", 2),
+    ("property photos", "/v1/rentals/{propertyId}/images", 3),
     ("outstanding balances", "/v1/leases/outstandingbalances", 3),
 ])
 def test_search_finds(index, query, path, within):
@@ -451,7 +473,8 @@ def test_live_scripts_refuse_production(script, tmp_path):
                BUILDIUM_DEPLOYMENT_MODE="production-readonly",
                BUILDIUM_BASE_URL="https://api.buildium.com",
                BUILDIUM_STATE_DIR=str(tmp_path / "state"),
-               PYTHONPATH=str(tmp_path))
+               # The checkout too, so a server the script starts is this one.
+               PYTHONPATH=os.pathsep.join([str(tmp_path), str(ROOT / "src")]))
     # -O: the check must not be an assert, which -O removes.
     done = subprocess.run([sys.executable, "-O", str(ROOT / "tests" / script)], env=env,
                           capture_output=True, text=True, timeout=60)

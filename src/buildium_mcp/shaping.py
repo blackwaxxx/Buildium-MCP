@@ -45,15 +45,19 @@ def project(data: Any, fields: list[str] | None) -> Any:
     return pick(data, wanted)
 
 
-def _has_field(value: Any, parts: list[str]) -> bool:
-    """Whether `value` has this field. A null or an empty list on the way there
-    cannot show that it does not, so either counts as having it."""
-    if not parts or value is None:
+def _has_field(value: Any, parts: list[str]) -> bool | None:
+    """Whether `value` has this field, or None if it cannot show either way,
+    because something on the way there is null or an empty list."""
+    if not parts:
         return True
+    if value is None:
+        return None
     if isinstance(value, list):
-        return not value or any(_has_field(item, parts) for item in value)
-    return (isinstance(value, dict) and parts[0] in value
-            and _has_field(value[parts[0]], parts[1:]))
+        answers = {_has_field(item, parts) for item in value}
+        return True if True in answers else False if False in answers else None
+    if not isinstance(value, dict) or parts[0] not in value:
+        return False
+    return _has_field(value[parts[0]], parts[1:])
 
 
 def with_data(out: dict[str, Any], data: Any, fields: list[str] | None) -> dict[str, Any]:
@@ -63,7 +67,7 @@ def with_data(out: dict[str, Any], data: Any, fields: list[str] | None) -> dict[
     Dropped silently, a misspelled one reads as "these records have no rent".
     """
     out["data"] = project(data, fields)
-    missing = [f for f in fields or [] if not _has_field(data, f.split("."))]
+    missing = [f for f in fields or [] if _has_field(data, f.split(".")) is False]
     if missing:
         out["fields_not_found"] = missing
     return out

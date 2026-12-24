@@ -97,7 +97,7 @@ async def test_paging_stops_at_the_total_without_an_extra_request(buildium):
     requests = buildium(collection(200))
     result = await server.get_endpoint("/v1/leases", all_pages=True)
     assert result["count"] == 200 and result["complete"] is True
-    assert len(requests) == 2
+    assert len(requests) == 1
 
 
 async def test_paging_survives_a_server_that_clamps_the_page_size(buildium):
@@ -120,9 +120,9 @@ async def test_paging_is_incomplete_when_pages_run_out_before_the_total(buildium
     result = await server.list_leases(all_pages=True)
     assert result["truncated_at"] == 1
     result = await server.list_leases(count_only=True)
-    assert result["truncated_at"] == 1 and "after 1 records" in result["truncation_note"]
+    assert result["truncated_at"] == 1 and "5 records, but only 1" in result["truncation_note"]
     result = await server.lease_roster(lease_status="Active")
-    assert result["truncated_at"] == 1 and "after 1 tenants" in result["truncation_note"]
+    assert result["truncated_at"] == 1 and "5 records, but only 1" in result["truncation_note"]
 
 
 async def test_a_total_smaller_than_what_arrived_is_ignored(buildium):
@@ -249,7 +249,7 @@ async def test_moved_out_excluded_counts_only_the_lease_asked_about(buildium):
     buildium(lambda r: httpx.Response(
         200, json=rows if r.url.path.endswith("tenants") else {"Id": 80}))
     result = await server.lease_roster(lease_id=80)
-    assert result["moved_out_excluded"] == 1 and result["tenants_seen"] == 2
+    assert result["moved_out_excluded"] == 1 and result["tenants_seen"] == 1
 
 
 async def test_a_past_lease_keeps_the_people_who_moved_out(buildium):
@@ -258,6 +258,185 @@ async def test_a_past_lease_keeps_the_people_who_moved_out(buildium):
     result = await server.lease_roster(lease_status="Past")
     assert result["roster"][0]["TenantCount"] == 2
     assert "moved_out_excluded" not in result
+
+
+async def test_the_roster_says_what_state_a_lease_is_in(buildium):
+    """Unfiltered, a past lease looked just like a current one."""
+    lease = {"Id": 61, "LeaseStatus": "Active", "Tenants": [
+        {"Id": 1, "Status": "Current"}, {"Id": 2, "Status": "Future"}]}
+    past = {"Id": 60, "LeaseStatus": "Past", "Tenants": [{"Id": 1, "Status": "MovedOut"}]}
+    buildium(lambda r: httpx.Response(200, json=[
+        {"Id": 1, "Leases": [lease, past]}, {"Id": 2, "Leases": [lease]}]))
+    rows = {x["LeaseId"]: x for x in (await server.lease_roster())["roster"]}
+    assert rows[60]["LeaseStatus"] == "Past" and rows[61]["LeaseStatus"] == "Active"
+    assert [t["Status"] for t in rows[61]["Tenants"]] == ["Current", "Future"]
+    assert [t["Status"] for t in rows[60]["Tenants"]] == ["MovedOut"]
+
+
+async def test_a_fixture_beside_two_real_tenants_is_still_a_genuine_co_tenancy(buildium):
+    lease = {"Id": 61, "LeaseStatus": "Active"}
+    buildium(lambda r: httpx.Response(200, json=[
+        {"Id": i, "FirstName": name, "Leases": [lease]}
+        for i, name in enumerate(["Ann", "Bo", "ZZ-MCPTEST-c"])]))
+    result = await server.lease_roster()
+    assert result["multi_tenant_lease_count_excluding_fixtures"] == 1
+    assert "0 of the 1 multi-tenant" in result["fixture_note"]
+
+
+async def test_a_tenant_who_left_and_came_back_is_there(buildium):
+    lease = {"Id": 61, "LeaseStatus": "Active", "Tenants": [
+        {"Id": 1, "Status": "MovedOut"}, {"Id": 1, "Status": "Current"}]}
+    buildium(lambda r: httpx.Response(200, json=[{"Id": 1, "Leases": [lease]}]))
+    result = await server.lease_roster()
+    assert result["roster"][0]["Tenants"][0]["Status"] == "Current"
+
+
+async def test_a_missing_name_is_not_the_word_none(buildium):
+    buildium(lambda r: httpx.Response(200, json=[
+        {"Id": 1, "FirstName": None, "LastName": "Smith", "Leases": [{"Id": 2}]}]))
+    assert (await server.lease_roster())["roster"][0]["Tenants"][0]["Name"] == "Smith"
+
+
+async def test_an_empty_roster_for_one_lease_says_why(buildium):
+    def handler(request):
+        if request.url.path == "/v1/leases/80":
+            return httpx.Response(200, json={
+                "Id": 80, "UnitId": 1, "LeaseStatus": "Past", "PropertyId": 5})
+        return httpx.Response(200, json=[_tenant(1, (80, 5, "Past"))])
+
+    buildium(handler)
+    result = await server.lease_roster(lease_id=80, lease_status="Active")
+    assert result["lease_count"] == 0 and "Past" in result["roster_note"]
+
+
+# -- a collection that changes while it is read --------------------------------------
+
+
+@pytest.mark.parametrize("after", [2498, 2501])
+async def test_a_change_during_a_scan_is_not_called_complete(buildium, after):
+    def handler(request):
+        total = 2500 if request.url.params["offset"] == "0" else after
+        return collection(total)(request)
+
+    buildium(handler)
+    result = await server.list_leases(count_only=True)
+    assert result["complete"] is False and result["truncated_at"] is None
+    assert "while this was being read" in result["truncation_note"]
+    assert "lower bound" not in result["truncation_note"]
+
+
+async def test_a_total_that_stops_being_sent_is_remembered(buildium):
+    def handler(request):
+        offset = int(request.url.params["offset"])
+        rows = [{"Id": i} for i in range({0: 1000, 1000: 10}.get(offset, 0))]
+        return httpx.Response(
+            200, json=rows, headers={} if offset else {"X-Total-Count": "1500"})
+
+    buildium(handler)
+    result = await server.list_leases(count_only=True)
+    assert result["complete"] is False
+
+
+async def test_a_tenant_read_twice_is_one_tenant(buildium):
+    lease = {"Id": 61, "LeaseStatus": "Active"}
+    row = {"Id": 1, "FirstName": "Ann", "Leases": [lease]}
+    buildium(lambda r: httpx.Response(200, json=[row, row]))
+    result = await server.lease_roster()
+    assert result["multi_tenant_lease_count"] == 0 and result["tenants_seen"] == 1
+
+
+# -- filters ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("query, named", [
+    ({"status": "Active"}, "status"), ({"leaseids": 5}, "leaseids"),
+    ({"leasestatuses": "Expired"}, "Expired"),
+    ({"leasestatuses": "Active,Expired"}, "Expired"),
+    ({"leasestatuses": ["Active", "Expired"]}, "Expired"),
+])
+@pytest.mark.parametrize("flags", [{}, {"all_pages": True}, {"count_only": True}])
+async def test_a_filter_buildium_would_ignore_is_refused(buildium, query, named, flags):
+    """Buildium ignores a name it does not know and returns everything: 240
+    leases for one lease ID."""
+    requests = buildium(collection(240))
+    result = await server.get_endpoint("/v1/leases", query=query, **flags)
+    assert result["ok"] is False and requests == []
+    assert named in result["error"] and "leasestatuses" in result["error"].lower()
+
+
+async def test_a_filter_name_is_sent_in_the_case_buildium_reads(buildium):
+    """LeaseStatuses=Active is ignored too, and returned all 240."""
+    requests = buildium(collection(3))
+    result = await server.get_endpoint(
+        "/v1/leases", query={"LeaseStatuses": "active", "PropertyIds": [1, 2]})
+    assert result["ok"] is True
+    params = requests[0].url.params
+    assert params["leasestatuses"] == "active" and params.get_list("propertyids") == ["1", "2"]
+
+
+async def test_one_filter_given_twice_is_refused(buildium):
+    requests = buildium(collection(3))
+    result = await server.get_endpoint(
+        "/v1/leases", query={"propertyids": 1, "PropertyIds": 2})
+    assert result["ok"] is False and requests == []
+
+
+async def test_a_filter_left_empty_is_not_sent(buildium):
+    requests = buildium(collection(3))
+    assert (await server.get_endpoint("/v1/leases", query={"propertyids": None}))["ok"] is True
+    assert "propertyids" not in requests[0].url.params
+
+
+# -- paging arguments -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("call", [
+    lambda: server.list_leases(offset=1000, all_pages=True),
+    lambda: server.get_endpoint("/v1/leases", query={"offset": 1000}, all_pages=True),
+])
+async def test_all_pages_carries_on_from_an_offset(buildium, call):
+    """The obvious next step after truncated_at: 1000 returned the same
+    thousand records again."""
+    buildium(collection(2300))
+    result = await call()
+    assert result["data"][0]["Id"] == 1000 and result["count"] == 1000
+    assert result["offset"] == 1000 and result["next_offset"] == 2000
+
+
+async def test_count_only_counts_everything_whatever_the_offset(buildium):
+    buildium(collection(300))
+    assert (await server.list_leases(offset=100, count_only=True))["count"] == 300
+
+
+@pytest.mark.parametrize("flags", [{}, {"all_pages": True}, {"count_only": True}])
+async def test_an_endpoint_that_does_not_page_is_read_once(buildium, flags):
+    """It ignores offset and sends no total: 150 rows read as an endless list."""
+    rows = [{"Id": i} for i in range(1000)]
+    requests = buildium(lambda r: httpx.Response(200, json=rows))
+    result = await server.get_endpoint("/v1/creditcardaccounts", **flags)
+    assert result["count"] == 1000 and len(requests) == 1
+    assert result.get("complete", True) is True and not result.get("has_more")
+
+
+async def test_a_list_tool_treats_an_empty_reply_as_an_empty_list(buildium):
+    buildium(lambda r: httpx.Response(204))
+    result = await server.list_leases()
+    assert result["count"] == 0 and result["data"] == []
+
+
+async def test_a_list_tool_given_something_else_says_so(buildium):
+    buildium(lambda r: httpx.Response(200, text="<html>maintenance</html>"))
+    assert (await server.list_leases())["ok"] is False
+
+
+async def test_limits_are_bounded_in_the_schema():
+    for tool in await server.mcp.list_tools():
+        limit = tool.parameters.get("properties", {}).get("limit")
+        assert limit is None or limit["minimum"] == 1, tool.name
+
+
+def test_search_refuses_a_method_that_does_not_exist():
+    assert server.search_endpoints("leases", method="fetch")["ok"] is False
 
 
 # -- lease_status ------------------------------------------------------------------
@@ -357,6 +536,13 @@ async def test_fields_that_exist_are_not_reported(buildium):
 
     buildium(lambda r: httpx.Response(200, json=[]))
     assert "fields_not_found" not in await server.list_leases(fields=["Id"])
+
+
+async def test_a_null_beside_a_misspelling_does_not_hide_it(buildium):
+    rows = [{"AccountDetails": {"Rent": 9}}, {"AccountDetails": None}]
+    buildium(lambda r: httpx.Response(200, json=rows))
+    result = await server.list_leases(fields=["AccountDetails.Rnet"])
+    assert result["fields_not_found"] == ["AccountDetails.Rnet"]
 
 
 # -- retired endpoints -------------------------------------------------------------

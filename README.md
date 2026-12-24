@@ -346,6 +346,13 @@ A dot reaches a nested field: `"AccountDetails.Rent"`. A name that no returned
 record has is listed in `fields_not_found`, so a typo does not read as missing
 data.
 
+### Filters
+
+Buildium ignores a query parameter it does not know and returns everything, and
+it knows them only in lower case. So `buildium_get` checks `query` against the
+endpoint's declared parameters and listed values, and refuses what would have
+been ignored, naming the valid ones. `buildium_describe_endpoint` lists them too.
+
 ### Files
 
 Buildium never moves bytes through its API. An upload request returns an AWS S3
@@ -393,7 +400,9 @@ a full page, and is then a hint rather than a guarantee.
 
 Pass `all_pages=true` to follow pagination to the end in one call, which is what
 you want whenever you are counting or aggregating. It returns `complete` rather
-than `has_more`, caps at 1000 records, and says so explicitly if it truncated:
+than `has_more`, caps at 1000 records, and says so explicitly if it truncated.
+`complete` is also false if records were added or removed during the read;
+`truncation_note` says which. Pass `offset` to carry on from `next_offset`:
 
 ```json
 {"ok": true, "count": 55, "complete": true, "pages_followed": true, "data": [...]}

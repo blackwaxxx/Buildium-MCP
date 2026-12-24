@@ -8,6 +8,7 @@ guardrails.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -183,14 +184,18 @@ def test_ownership_does_not_leak_across_collections(tracker):
         check_write("DELETE", "/v1/vendors/5", None, tracker, confirm=True)
 
 
-def test_open_mode_lifts_fixture_rules(tracker, monkeypatch):
-    monkeypatch.setenv("BUILDIUM_WRITE_MODE", "open")
+def _in_mode(tracker, mode):
+    return FixtureTracker(dataclasses.replace(tracker.config, write_mode=mode))
+
+
+def test_open_mode_lifts_fixture_rules(tracker):
+    tracker = _in_mode(tracker, "open")
     check_write("POST", "/v1/rentals/appliances", {"Name": "Real Fridge"}, tracker)
     check_write("PUT", "/v1/rentals/appliances/999", {"Name": "Real"}, tracker)
 
 
-def test_open_mode_still_requires_delete_confirm(tracker, monkeypatch):
-    monkeypatch.setenv("BUILDIUM_WRITE_MODE", "open")
+def test_open_mode_still_requires_delete_confirm(tracker):
+    tracker = _in_mode(tracker, "open")
     with pytest.raises(GuardViolation, match="confirm"):
         check_write("DELETE", "/v1/rentals/appliances/999", None, tracker)
 
@@ -198,6 +203,8 @@ def test_open_mode_still_requires_delete_confirm(tracker, monkeypatch):
 def test_unknown_write_mode_falls_back_to_safe(tracker, monkeypatch):
     """A typo in the env var must not silently disable the guardrails."""
     monkeypatch.setenv("BUILDIUM_WRITE_MODE", "opne")
+    assert cfg.write_mode() == "fixtures"
+    tracker = _in_mode(tracker, cfg.write_mode())
     with pytest.raises(GuardViolation, match="must start with"):
         check_write("POST", "/v1/rentals/appliances", {"Name": "Fridge"}, tracker)
 
@@ -332,8 +339,10 @@ def test_name_fields_are_ranked_within_a_node():
     assert _extract_name({"Title": "t", "Name": "n"}) == "n"
 
 
-def test_empty_and_non_string_names_are_ignored():
-    assert _collect_names({"Name": "", "Title": 5, "Subject": None}) == ([], False)
+def test_only_a_null_name_is_no_name():
+    """"" and 5 cannot carry the prefix, so they are reported and refused."""
+    assert _collect_names({"Name": "", "Title": 5, "Subject": None}) == (
+        [("Name", ""), ("Title", 5)], False)
 
 
 def _buried(depth):
@@ -2302,10 +2311,10 @@ async def test_call_endpoint_can_count_any_collection(counting_runtime):
 
     transport = counting_runtime(3001)
     result = await server_mod.call_endpoint(
-        "GET", "/v1/vendors", query={"statuses": "Active"}, count_only=True
+        "GET", "/v1/vendors", query={"status": "Active"}, count_only=True
     )
     assert result["count"] == 3001 and result["complete"] is True
-    assert transport.requests[0]["statuses"] == "Active"
+    assert transport.requests[0]["status"] == "Active"
 
 
 async def test_call_endpoint_count_only_is_get_only(counting_runtime):

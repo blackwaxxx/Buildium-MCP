@@ -27,9 +27,10 @@ as its own `Name`. A "name" is one of five fields — `Name`, `Title`, `Subject`
 `CompanyName`, a memo) is neither checked nor enough to make a record
 identifiable. Names are matched in any case.
 
-A name makes a record identifiable only where the endpoint's body has that
-field in the spec. A `Name` added to a journal entry, which has none, is not
-counted, because Buildium has nowhere to keep it.
+Off the sandbox, a body may hold only fields the spec gives that endpoint. This
+is what keeps the check honest: a `Name` added to a journal entry, which has
+none, would satisfy it and identify nothing. The cost is that a field Buildium
+added after this spec was published is refused in `fixtures` mode.
 
 A create with none of those fields anywhere covers most financial posts:
 charges, payments, journal entries, checks. It is allowed against the sandbox
@@ -47,7 +48,9 @@ In the sandbox it may be any record, because the data is disposable.
 carries the `UnitId` of an existing unit; an upload to `/v1/files/uploads`
 carries the `EntityId` it attaches to. Those references are everywhere in
 Buildium's write bodies (units, properties, GL accounts, vendors), and most
-point at records no test would ever create, so they are not checked. In
+point at records no test would ever create, so they are not checked. Some reach
+further than others: `ReplaceExistingOwnershipAccount` on a new ownership
+account replaces the one on that unit, and a new tenant can name a live lease. In
 production, a prefixed lease can therefore be created on a real unit, and a
 prefixed file attached to a real record. Fixtures mode is a guard against
 *accidental* damage, not an authorization system. For real work in production
@@ -72,6 +75,19 @@ sum or grouping.
 compact join rather than the records. It reads up to 100,000 tenants, reads only
 one unit when given a lease, and above 300 leases returns counts instead of the
 tenant-by-tenant listing.
+
+## A filter newer than the bundled spec is refused
+
+Buildium ignores query parameters it does not know, so `buildium_get` refuses any
+the spec does not declare. One Buildium has added since this release is refused
+too, until the spec is updated: point `BUILDIUM_SPEC_PATH` at a newer copy.
+
+## A read is not a snapshot
+
+Buildium pages by offset. If records are added or removed while the pages are
+being read, one can be missed or repeated. That is detected from Buildium's
+total and reported as `complete: false`, except when one is added and another
+removed, which leaves the total the same.
 
 ## "Created this session" is in memory only
 

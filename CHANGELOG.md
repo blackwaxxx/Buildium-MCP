@@ -9,8 +9,27 @@
   fragments and unfilled `{placeholders}` in a path are refused too.
 - In `fixtures` mode off the sandbox, a name counts as identifying a record only
   if the endpoint's body has that field. Adding a prefixed `Name` to a journal
-  entry, which has none, used to get it created. Names are also checked in any
-  case, since `name` may well set `Name`.
+  entry, which has none, used to get it created. A body with anything the
+  endpoint does not declare is refused there, which also stops a key spelled
+  `Tenants[0]` or `firstname` from passing for a name. A name given as a number
+  or as "" is refused rather than skipped, a record with a name of its own must
+  carry the prefix there, and an update may not rename a record out of the
+  prefix.
+- `fixtures` mode no longer sends emails or announcements from a live account.
+- `buildium_health` re-read the `.env` files on every call, so checking it could
+  switch `BUILDIUM_WRITE_MODE` to `open` in a running server. Configuration is
+  now read once.
+- `buildium_upload_file` recognised this server's own logs and configuration by
+  their path as text. On macOS another case, or a path through
+  `/System/Volumes/Data`, got past that, as did a log kept outside the usual
+  folder. They are now compared as files.
+- A key or secret with a line break in it was quoted whole in the error message
+  and `run.log`. It is refused at startup, unseen, and credentials are removed
+  from anything logged or returned. A partly configured server no longer shows
+  the ends of the secret, nor a password written into `BUILDIUM_BASE_URL`, and a
+  storage error reports its code rather than text that quotes the access key.
+- The credentialed HTTP client refuses any request that is not to Buildium over
+  https in every mode, and one whose `target` differs from its URL.
 - `BUILDIUM_BASE_URL` must be https. An `http://` address was accepted in the
   modes that allow writes, and sent the client secret unencrypted.
 - A file download no longer follows a redirect to a plain-http address, and a
@@ -38,7 +57,28 @@
 - The live test scripts refuse to run against anything but the sandbox, and
   `stdio_check.py` uses the endpoints that replaced the retired appliance ones.
 
+- An unexpected exception in a tool is returned as an error, with URLs and
+  credentials removed. A create whose reply held NaN or a broken character was
+  reported as failed. A save location that cannot be used is refused before the
+  file is fetched.
+
 Read tools that returned a partial or wrong answer with nothing to say so:
+- `buildium_get` passed on any query parameter. Buildium ignores one it does not
+  know and returns everything, so `leaseids=5` on `/v1/leases` came back with
+  all the leases, and so did `LeaseStatuses`, which it reads only in lower case.
+  A parameter or listed value the endpoint does not have is now refused, with
+  the valid ones, and names are sent in the case Buildium reads.
+- A collection that changed while its pages were being read was called complete.
+  `complete` is now false when Buildium's total moves between pages, and
+  `truncation_note` says why.
+- `offset` was ignored with `all_pages`, so asking for the next thousand records
+  returned the first thousand again.
+- Endpoints that do not page were read as if they did, and could return the same
+  records over and over.
+- `buildium_lease_roster` did not say whether a lease was active, past or future.
+  Each row has a `LeaseStatus` and each tenant a `Status`.
+- `multi_tenant_lease_count_excluding_fixtures` left out a lease with two real
+  tenants and a test one. A tenant with no first name was called "None".
 - `buildium_lease_roster` with `lease_status=Active` left out tenants who stayed
   on after their fixed term ended. Buildium's tenant filter judges the term, not
   the lease, so the status is now matched against each tenant's leases. This
@@ -68,7 +108,8 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   which did not say. It is under `env_files_searched`.
 - The Claude Desktop setting "Allow changes in production" referred to the wrong
   toggle for editing existing records.
-- `limit=0` returned a `next_offset` pointing back at the same page.
+- `limit=0` returned a `next_offset` pointing back at the same page. The least is
+  now 1.
 
 ### Changed
 - `total_count`, `has_more` and `complete` come from Buildium's `X-Total-Count`

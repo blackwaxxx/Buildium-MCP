@@ -30,7 +30,6 @@ Mode is read from BUILDIUM_WRITE_MODE and defaults to fixtures.
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -109,7 +108,7 @@ _MAX_NAME_DEPTH = 6
 _MAX_NAME_NODES = 512
 
 
-def _collect_names(payload: Any) -> tuple[list[tuple[str, str]], bool]:
+def _collect_names(payload: Any) -> tuple[list[tuple[str, Any]], bool]:
     """Every human-readable label in `payload`, as (field path, value) pairs.
 
     Returns ``(names, truncated)``. Breadth-first, so a record's own top-level
@@ -123,7 +122,7 @@ def _collect_names(payload: Any) -> tuple[list[tuple[str, str]], bool]:
     name past the node cap would be a way to walk an unprefixed record straight
     through the check.
     """
-    found: list[tuple[str, str]] = []
+    found: list[tuple[str, Any]] = []
     queue: list[tuple[str, Any, int]] = [("", payload, 0)]
     visited = 0
     truncated = False
@@ -143,7 +142,9 @@ def _collect_names(payload: Any) -> tuple[list[tuple[str, str]], bool]:
                  if str(key).lower() in _NAME_RANK), key=lambda pair: pair[0])
             for _rank, key in labels:
                 value = node[key]
-                if isinstance(value, str) and value:
+                # Null is no name. A number or "" is one that cannot carry the
+                # prefix, and beside a prefixed sibling it was passed over.
+                if value is not None and not isinstance(value, (dict, list)):
                     found.append((f"{prefix}{key}", value))
             children = [
                 (f"{prefix}{key}.", value)
@@ -173,7 +174,7 @@ def _collect_names(payload: Any) -> tuple[list[tuple[str, str]], bool]:
 def _extract_name(payload: Any) -> str | None:
     """The single best label for `payload`, for the artifact log."""
     names, _ = _collect_names(payload)
-    return names[0][1] if names else None
+    return str(names[0][1]) if names else None
 
 
 # How to get past a fixtures-mode refusal, for both kinds of user: the
@@ -200,9 +201,9 @@ def _parent_records(path: str) -> list[str]:
     ]
 
 
-def write_mode() -> str:
-    mode = os.getenv("BUILDIUM_WRITE_MODE", "fixtures").strip().lower()
-    return mode if mode in ("fixtures", "open") else "fixtures"
+# A prefix makes a record identifiable and removable. It does not unsend a
+# message, so there is no harmless test version of these in a live account.
+MESSAGE_PATHS = frozenset({"/v1/communications/emails", "/v1/communications/announcements"})
 
 
 def check_write(
@@ -213,6 +214,7 @@ def check_write(
     *,
     confirm: bool = False,
     declared_names: frozenset[str] | None = None,
+    unknown_field: str | None = None,
 ) -> None:
     """Raise GuardViolation if this write is not permitted. Returns None if OK.
 
@@ -220,6 +222,11 @@ def check_write(
     its body really has. Buildium has nowhere to keep any other, so a prefix in
     one does not make the record identifiable. None means the caller does not
     know, and every name found counts.
+
+    `unknown_field` is SpecIndex.unknown_field for the body: the first thing in
+    it the endpoint does not have. Off the sandbox it is refused, because every
+    way of dressing up a body to look identifiable (a key spelled "Tenants[0]",
+    "firstname" beside "FirstName", a look-alike letter) needs one.
     """
     method = method.upper()
     if method not in WRITE_METHODS:
@@ -239,7 +246,7 @@ def check_write(
         # check below and gets refused for lacking a ZZ-MCPTEST- title.
         return
 
-    mode = write_mode()
+    mode = tracker.config.write_mode
 
     if method in DESTRUCTIVE_METHODS and not confirm:
         raise GuardViolation(
@@ -269,6 +276,13 @@ def check_write(
                 "BUILDIUM_FIXTURE_PREFIX to a non-blank value."
             )
 
+        if not tracker.config.is_sandbox and path in MESSAGE_PATHS:
+            raise GuardViolation(
+                f"POST {path} refused in 'fixtures' mode: it would send a message "
+                f"to real people from {tracker.config.host}, and a prefix cannot "
+                f"take that back. {_OPEN_HINT} to send messages deliberately."
+            )
+
         # A renewal of a lease, a charge on it, a note on it: each changes a
         # record as surely as a PUT does, while carrying a perfectly good
         # prefixed name. Off the sandbox that record must be ours. In the
@@ -286,22 +300,28 @@ def check_write(
                         "existing records."
                     )
 
+        if unknown_field is not None and not tracker.config.is_sandbox:
+            raise GuardViolation(
+                f"POST {path} refused in 'fixtures' mode: {unknown_field} is not a "
+                "field of this endpoint, so what Buildium would do with it is "
+                "unknown. buildium_describe_endpoint lists the fields; names are "
+                "case-sensitive here."
+            )
+
         # Every label on the payload, not just the top-level one: creating a
         # lease creates its tenants, and an unprefixed tenant is exactly the
         # untagged record this mode exists to prevent.
         names, truncated = _collect_names(body)
-        for field_path, name in names:
-            if not name.startswith(prefix):
-                raise GuardViolation(
-                    f"POST {path} refused in 'fixtures' mode: {field_path} is "
-                    f"{name!r}, which must start with {prefix!r} so test data "
-                    "stays identifiable and removable. Either prefix it, or "
-                    f"{_OPEN_HINT} to create real records."
-                )
+        _require_prefix(method, path, names, prefix)
 
         if declared_names is not None:
             names = [(where, name) for where, name in names
                      if re.sub(r"\[\d+\]", "[]", where).lower() in declared_names]
+            # The record's own name, where it has one: a work order is not
+            # identified by the name of a task inside it.
+            own = {where for where in declared_names if "." not in where}
+            if own:
+                names = [(where, name) for where, name in names if where.lower() in own]
 
         # Either nothing on this payload can carry the prefix, or the payload
         # was too big to finish reading and an unprefixed name could be hiding
@@ -315,7 +335,7 @@ def check_write(
             why = (
                 "it is too large or deeply nested to check in full"
                 if truncated
-                else f"it has no name field that could carry the {prefix!r} prefix"
+                else f"it has no name field carrying the {prefix!r} prefix"
             )
             raise GuardViolation(
                 f"POST {path} refused in 'fixtures' mode: {why}, so the record "
@@ -337,3 +357,20 @@ def check_write(
             "created earlier in this run are listed by buildium_created_fixtures. "
             f"{_OPEN_HINT} to operate on pre-existing records."
         )
+
+    # Ours, and to stay findable as ours.
+    if method != "DELETE":
+        _require_prefix(method, path, _collect_names(body)[0], prefix)
+
+
+def _require_prefix(
+    method: str, path: str, names: list[tuple[str, Any]], prefix: str
+) -> None:
+    for field_path, name in names:
+        if not (isinstance(name, str) and name.startswith(prefix)):
+            raise GuardViolation(
+                f"{method} {path} refused in 'fixtures' mode: {field_path} is "
+                f"{name!r}, which must start with {prefix!r} so test data "
+                "stays identifiable and removable. Either prefix it, or "
+                f"{_OPEN_HINT} to work with real records."
+            )

@@ -27,7 +27,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from urllib.parse import urlparse
@@ -237,6 +237,7 @@ class Config:
     mode_source: str = "default"
     log_dir_error: str | None = None
     env_files_loaded: tuple[str, ...] = ()
+    write_mode: str = field(default_factory=lambda: write_mode())
 
     @property
     def host(self) -> str:
@@ -298,13 +299,16 @@ def parse_deployment_mode(raw: str | None) -> tuple[DeploymentMode, str]:
         ) from None
 
 
-def _redact(value: str) -> str:
-    """Never echo a secret. Show only enough to tell two keys apart."""
-    if not value:
-        return "<empty>"
-    if len(value) <= 8:
-        return "*" * len(value)
-    return f"{value[:4]}…{value[-2:]} (len {len(value)})"
+def without_userinfo(url: str) -> str:
+    """A URL as it may be shown: a password in it is still a password."""
+    return re.sub(r"//[^/]*@", "//", url)
+
+
+def write_mode() -> str:
+    """BUILDIUM_WRITE_MODE, as set right now. Config.write_mode is the one in
+    force: it is read once, so that nothing can change it mid-session."""
+    mode = os.getenv("BUILDIUM_WRITE_MODE", "fixtures").strip().lower()
+    return mode if mode in ("fixtures", "open") else "fixtures"
 
 
 def _check_host(host: str, mode: DeploymentMode) -> None:
@@ -329,6 +333,7 @@ def _check_host(host: str, mode: DeploymentMode) -> None:
             "production BUILDIUM_BASE_URL; neither alone is enough."
         )
 
+    host = host.rpartition("@")[2]
     raise ConfigError(
         f"Refusing to start against unrecognized host {host!r}. "
         f"Approved hosts: {', '.join(sorted(SANDBOX_HOSTS | PRODUCTION_HOSTS))}. "
@@ -379,8 +384,11 @@ def load_env_files() -> list[str]:
     return loaded
 
 
-def load_config() -> Config:
-    env_files_loaded = load_env_files()
+def load_config(env_files_loaded: list[str] | None = None) -> Config:
+    """Read the configuration. Pass what load_env_files returned if it has
+    already run, so that the files are read once."""
+    if env_files_loaded is None:
+        env_files_loaded = load_env_files()
 
     mode, mode_source = parse_deployment_mode(os.getenv(MODE_ENV_VAR))
 
@@ -391,13 +399,13 @@ def load_config() -> Config:
 
     host = urlparse(base_url).netloc.lower()
     if not host:
-        raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {base_url!r}. "
+        raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {without_userinfo(base_url)!r}. "
                           "It must start with https://.")
     # Every request carries the client secret in a header. The read-only modes
     # also check this in the transport; the others have no such guard.
     if urlparse(base_url).scheme != "https":
         raise ConfigError(
-            f"BUILDIUM_BASE_URL must start with https://, not {base_url!r}: "
+            f"BUILDIUM_BASE_URL must start with https://, not {without_userinfo(base_url)!r}: "
             "anything else would send the client secret unencrypted."
         )
 
@@ -408,10 +416,20 @@ def load_config() -> Config:
     if not client_id or not client_secret:
         raise ConfigError(
             "BUILDIUM_CLIENT_ID and BUILDIUM_CLIENT_SECRET must both be set "
-            f"(got id={_redact(client_id)}, secret={_redact(client_secret)}). "
+            f"(id is {'set' if client_id else 'missing'}, secret is "
+            f"{'set' if client_secret else 'missing'}). "
             "Pass them in your MCP client's env block, or put them in a .env "
             "file; buildium_health lists where one is looked for."
         )
+
+    for name, value in (("BUILDIUM_CLIENT_ID", client_id),
+                        ("BUILDIUM_CLIENT_SECRET", client_secret)):
+        # Each is sent as a header, and httpx quotes one it cannot send in full.
+        if not (value.isascii() and value.isprintable()):
+            raise ConfigError(
+                f"{name} contains a line break or another character a key cannot "
+                "have. Copy it again from Buildium, on one line."
+            )
 
     spec_path = paths.resolve_spec_path()
     if not spec_path.is_file():

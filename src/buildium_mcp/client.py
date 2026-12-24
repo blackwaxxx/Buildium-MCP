@@ -94,7 +94,8 @@ class ReadOnlyTransportGuard(httpx.AsyncBaseTransport):
         method = request.method.strip().upper()
         host = (request.url.host or "").lower()
         path = _wire_path(request)
-        if request.url.scheme != "https" or host not in self._allowed_hosts:
+        _refuse_elsewhere(request)
+        if host not in self._allowed_hosts:
             raise ReadOnlyViolation(
                 f"{method} {path} blocked: {request.url.scheme}://{host} is not "
                 "an approved Buildium host over https. No request was sent."
@@ -142,7 +143,55 @@ class Response:
         match and not just this page. None when absent or unreadable.
         """
         value = self.headers.get("x-total-count", "").strip()
-        return int(value) if value.isdecimal() else None
+        # Bounded, because int() refuses a string of thousands of digits.
+        return int(value) if re.fullmatch(r"[0-9]{1,18}", value) else None
+
+
+# The most Buildium returns for one request.
+MAX_PAGE_SIZE = 1000
+
+
+@dataclass(frozen=True)
+class Scan:
+    """What following a collection's pages produced, and whether it is all."""
+
+    records: list[Any]
+    # Why reading ended before the end of the collection, or None if it did not.
+    stopped: str | None = None
+    # Buildium's total moved between pages. Offsets shift with it, so a record
+    # can be missed or read twice even though every page arrived.
+    changed: bool = False
+
+    @property
+    def complete(self) -> bool:
+        return self.stopped is None and not self.changed
+
+    @property
+    def problem(self) -> str | None:
+        """What to tell the reader, or None when this is everything."""
+        parts = [self.stopped] if self.stopped else []
+        if self.changed:
+            parts.append("Records were added or removed while this was being read, so "
+                         "one may be missing or repeated. Run it again for an exact "
+                         "answer.")
+        return " ".join(parts) or None
+
+
+def _refuse_elsewhere(request: httpx.Request) -> None:
+    """Raise unless this request goes to Buildium over https.
+
+    An *absolute* URL handed to httpx retargets the request away from base_url,
+    and extensions["target"] replaces the path on the wire, while the client's
+    default headers carry the API credentials to wherever that is.
+    """
+    host = (request.url.host or "").lower()
+    if (request.url.scheme != "https" or host not in SANDBOX_HOSTS | PRODUCTION_HOSTS
+            or "target" in request.extensions):
+        raise ReadOnlyViolation(
+            f"{request.method} blocked: {request.url.scheme}://{host} is not an "
+            "approved Buildium host over https, or the request names another target. "
+            "No request was sent."
+        )
 
 
 class BuildiumClient:
@@ -159,6 +208,9 @@ class BuildiumClient:
             transport=transport,
             base_url=config.base_url,
             timeout=httpx.Timeout(30.0, connect=10.0),
+            # The modes that write have no transport guard: replacing the
+            # transport would also turn off the user's proxy settings.
+            event_hooks={"request": [self._stay_on_buildium]},
             headers={
                 "x-buildium-client-id": config.client_id,
                 "x-buildium-client-secret": config.client_secret,
@@ -169,6 +221,18 @@ class BuildiumClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    @staticmethod
+    async def _stay_on_buildium(request: httpx.Request) -> None:
+        _refuse_elsewhere(request)
+
+    def scrub(self, text: str) -> str:
+        """Take the credentials out of text that is about to leave the process.
+        An httpx error can quote the header it choked on."""
+        for value in (self.config.client_secret, self.config.client_id):
+            if len(value) >= 8:  # shorter is a test value, and matches everything
+                text = text.replace(value, "<redacted>")
+        return text
 
     # -- audit -------------------------------------------------------------
 
@@ -182,7 +246,7 @@ class BuildiumClient:
         record["ts"] = datetime.now(timezone.utc).isoformat()
         try:
             with paths.open_private_append(self.config.run_log) as fh:
-                fh.write(json.dumps(record, default=str) + "\n")
+                fh.write(self.scrub(json.dumps(record, default=str)) + "\n")
         except OSError:
             # An audit failure must not take down the call it was recording.
             pass
@@ -244,16 +308,13 @@ class BuildiumClient:
                     }
                 )
                 raise BuildiumError(
-                    f"Network error calling {method} {path}: {exc}. "
+                    f"Network error calling {method} {path}: {self.scrub(str(exc))}. "
                     "Check connectivity and that the base URL is reachable."
                 ) from exc
 
             elapsed_ms = round((time.monotonic() - started) * 1000)
 
-            try:
-                data: Any = resp.json() if resp.content else None
-            except ValueError:
-                data = resp.text
+            data = _parse(resp)
 
             self._audit(
                 {
@@ -286,25 +347,30 @@ class BuildiumClient:
 
     # -- pagination --------------------------------------------------------
 
-    async def get_all_pages(
+    async def scan(
         self,
         path: str,
         query: dict[str, Any] | None = None,
         *,
-        page_size: int = 100,
+        page_size: int = MAX_PAGE_SIZE,
         max_records: int = 1000,
+        start: int = 0,
+        pages: bool = True,
         keep: Callable[[Any], Any] | None = None,
-    ) -> tuple[list[Any], bool]:
-        """Follow offset/limit until the collection is exhausted.
+    ) -> Scan:
+        """Follow offset/limit from `start` until the collection is exhausted.
 
-        Returns (records, truncated). `truncated` is True when the cap was hit
-        with more still available — an honest signal that the answer is
-        partial, which matters more than the records themselves if a caller is
-        about to count something.
+        The result says whether that is everything. An honest signal that an
+        answer is partial matters more than the records themselves if a caller
+        is about to count something.
 
         `keep`, if given, maps each record as its page arrives, and only the
         result is retained. A tenant record is about 2.5 KB; a scan that needs
         three fields of each should not hold every full record in memory.
+
+        `pages` is False for an endpoint whose spec declares no offset. Unless
+        it sends a total after all, its one reply is the whole collection, and
+        asking for the next page would return the same records again.
 
         The end of a collection is where X-Total-Count says it is. Without that
         header it is a short page, so a collection whose size is an exact
@@ -316,9 +382,11 @@ class BuildiumClient:
         "count 0, complete".
         """
         records: list[Any] = []
-        offset = 0
-        total: int | None = None
-        while len(records) < max_records:
+        offset = start
+        known: int | None = None    # the last total Buildium sent
+        changed = False
+        problem = None
+        while True:
             limit = min(page_size, max_records - len(records))
             resp = await self.request(
                 "GET", path, query={**(query or {}), "limit": limit, "offset": offset}
@@ -333,27 +401,42 @@ class BuildiumClient:
                 )
             records.extend(map(keep, page) if keep else page)
             offset += len(page)
-            total = resp.total
-            if total is not None and page and total < offset:
-                total = None  # contradicted by the records already here
-            if total is None:
-                if len(page) < limit:
-                    return records, False
-            elif offset >= total:
-                return records, False
-            elif not page:
-                # Fewer records arrived than Buildium says exist.
-                return records, True
 
-        # We stopped at the cap. If no total says whether that actually
-        # truncated anything, one more request does, so the caller is never
-        # left guessing.
-        if total is not None:
-            return records, offset < total
-        probe = await self.request("GET", path, query={**(query or {}), "limit": 1,
-                                                       "offset": offset})
-        more = bool(probe.data if isinstance(probe.data, list) else [])
-        return records, more
+            total = resp.total
+            if total is not None:
+                changed = changed or known not in (None, total)
+                known = total
+            # A total the records already here contradict is no total.
+            total = known if known is not None and (known >= offset or not page) else None
+
+            if total is None:
+                if not pages or len(page) < limit:
+                    break
+            elif offset >= total:
+                break
+            elif not page:
+                problem = (f"Buildium says there are {total} records, but only "
+                           f"{offset} arrived.")
+                break
+            if len(records) >= max_records:
+                # If no total says whether that truncated anything, one more
+                # request does, so the caller is never left guessing.
+                if total is None:
+                    probe = await self.request(
+                        "GET", path, query={**(query or {}), "limit": 1, "offset": offset})
+                    if not probe.data:
+                        break
+                problem = f"Stopped after {len(records)} records with more remaining."
+                break
+
+        return Scan(records, stopped=problem, changed=changed)
+
+    async def get_all_pages(
+        self, path: str, query: dict[str, Any] | None = None, **options: Any,
+    ) -> tuple[list[Any], bool]:
+        """scan(), as (records, incomplete)."""
+        result = await self.scan(path, query, **options)
+        return result.records, not result.complete
 
     # -- files: Buildium's two-step signed-URL flow ------------------------
     #
@@ -457,13 +540,16 @@ class BuildiumClient:
                                     content=file_bytes, headers=signed_headers)
         # 3xx too: a PUT is not redirected, so the bytes landed nowhere.
         if resp.status_code >= 300:
+            # Only the code: the rest of an S3 error quotes the access key and
+            # what was signed.
+            code = re.search(r"<Code>([A-Za-z0-9]{1,64})</Code>", resp.text)
             raise BuildiumError(
                 f"Buildium accepted the upload request but the storage host "
                 f"rejected the bytes with HTTP {resp.status_code}. "
                 "SignatureDoesNotMatch here means the signed headers were not "
                 "reproduced exactly — every entry of the ticket's Headers must "
-                "be sent verbatim as an HTTP header. "
-                f"{resp.text[:300]}",
+                "be sent verbatim as an HTTP header."
+                + (f" The host's code was {code[1]}." if code else ""),
                 status=resp.status_code,
             )
         return {
@@ -501,7 +587,7 @@ class BuildiumClient:
     def _translate(self, status: int, data: Any, method: str, path: str) -> BuildiumError:
         detail = ""
         if isinstance(data, dict):
-            user_msg = data.get("UserMessage") or data.get("Message") or ""
+            user_msg = str(data.get("UserMessage") or data.get("Message") or "")
             errors = data.get("Errors") or []
             if isinstance(errors, list) and errors:
                 parts = [
@@ -568,6 +654,25 @@ class BuildiumClient:
                 payload=data,
             )
         return BuildiumError(f"{base}. {detail}", status=status, payload=data)
+
+
+def _parse(resp: httpx.Response) -> Any:
+    """The body as JSON that can be passed on, else as text.
+
+    NaN and Infinity, a lone surrogate, or nesting too deep to read would each
+    fail later, while the answer is being sent, and report a create that
+    happened as one that did not.
+    """
+    if not resp.content:
+        return None
+    try:
+        data = json.loads(resp.content, parse_constant=lambda _name: None)
+        if b"\\ud" in resp.content.lower():
+            text = json.dumps(data, ensure_ascii=False)
+            data = json.loads(text.encode("utf-8", "replace"))
+        return data
+    except (ValueError, RecursionError):
+        return resp.text
 
 
 def _confined(path: str, allowed, purpose: str) -> str:

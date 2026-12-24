@@ -16,6 +16,7 @@ import inspect
 import logging
 import mimetypes
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -24,7 +25,7 @@ from pydantic import Field
 
 from . import __version__, paths
 from .banner import configure_logging, emit_banner
-from .client import BuildiumError
+from .client import BuildiumError, Scan
 from .config import is_download_request_path, is_upload_request_path
 from .guards import GuardViolation, check_write
 from .runtime import (
@@ -34,6 +35,7 @@ from .runtime import (
     get_runtime,
     startup_status,
 )
+from .spec import HTTP_METHODS
 from .shaping import (
     is_fixture as _is_fixture,
     list_result as _list_result,
@@ -60,8 +62,25 @@ def _startup_err(exc: StartupError) -> dict[str, Any]:
     }
 
 
+def _tool_failed(name: str, exc: Exception) -> dict[str, Any]:
+    """An exception nothing expected, as a result.
+
+    The text loses its URLs, because a signed one is a credential for the file
+    behind it, and the API credentials.
+    """
+    text = re.sub(r"https?://\S+", "<url>", str(exc))
+    try:
+        text = get_runtime().client.scrub(text)
+    except StartupError:
+        pass
+    advice = (" If this was a write, check whether it happened before trying it again."
+              if name in ("call_endpoint", "upload_file") else "")
+    return {"ok": False, "error": f"The tool failed: {text}.{advice}",
+            "type": type(exc).__name__}
+
+
 def _guarded(fn):
-    """Catch StartupError and return it as data.
+    """Catch StartupError, and anything unexpected, and return it as data.
 
     Wrapped with functools.wraps and deliberately *signature-preserving*:
     FastMCP derives each tool's JSON schema by inspecting the callable, so
@@ -75,6 +94,8 @@ def _guarded(fn):
                 return await fn(*args, **kwargs)
             except StartupError as exc:
                 return _startup_err(exc)
+            except Exception as exc:
+                return _tool_failed(fn.__name__, exc)
         return wrapper
 
     @functools.wraps(fn)
@@ -83,7 +104,10 @@ def _guarded(fn):
             return fn(*args, **kwargs)
         except StartupError as exc:
             return _startup_err(exc)
+        except Exception as exc:
+            return _tool_failed(fn.__name__, exc)
     return wrapper
+
 
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
              "openWorldHint": True}
@@ -100,7 +124,9 @@ WRITE_CAPABLE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint
 ApiPath = Annotated[str, Field(
     description='Buildium API path, e.g. "/v1/vendors" or "/v1/leases/12345".')]
 Query = Annotated[dict[str, Any] | None, Field(
-    description='Query-string parameters, e.g. {"statuses": "Active"}. Some endpoints '
+    description='Query-string parameters, e.g. {"leasestatuses": "Active"}. One the '
+                "endpoint does not have is refused, because Buildium would ignore it "
+                "and return everything. Some endpoints "
                 "cap a date range at 365 or 90 days; buildium_describe_endpoint says "
                 "which.")]
 Fields = Annotated[list[str] | None, Field(
@@ -109,7 +135,7 @@ Fields = Annotated[list[str] | None, Field(
                 "come back in fields_not_found. Buildium records are large and carry "
                 "tax IDs and addresses you may not need.")]
 AllPages = Annotated[bool, Field(
-    description="Follow pagination and return the records, up to 1000. Use it for "
+    description="Follow pagination and return the records, up to 1000 from offset. Use it for "
                 "totals and other aggregates; a figure from one page is wrong "
                 "whenever there is more than one page.")]
 CountOnly = Annotated[bool, Field(
@@ -119,7 +145,7 @@ ExcludeFixtures = Annotated[bool, Field(
     description="Leave out test records, whose names start with the fixture prefix "
                 "(see buildium_health). When any are present the response says so "
                 "either way.")]
-Limit = Annotated[int, Field(description="Records per page, 1-1000.")]
+Limit = Annotated[int, Field(ge=1, description="Records per page, 1-1000.")]
 Offset = Annotated[int, Field(
     description="How many records to skip. Use next_offset from the previous page.")]
 PropertyId = Annotated[int | None, Field(description="Only this rental property.")]
@@ -210,13 +236,16 @@ def list_tags() -> dict[str, Any]:
 def search_endpoints(
     query: Annotated[str, Field(description='Natural keywords, e.g. "work orders", "lease transactions", "gl accounts".')],
     method: Annotated[str | None, Field(description="Only endpoints with this HTTP method: get, post, put, patch or delete.")] = None,
-    limit: Annotated[int, Field(description="Most results to return.")] = 25,
+    limit: Annotated[int, Field(ge=1, description="Most results to return.")] = 25,
 ) -> dict[str, Any]:
     """Find Buildium API endpoints by keyword.
 
     Searches paths, summaries, tags, operation IDs and field names across all
     462 operations, and knows common synonyms. Start here when you don't already know the exact path.
     """
+    if method and method.lower() not in HTTP_METHODS:
+        return _err(InvalidArgument(
+            f"{method!r} is not a method. Use {', '.join(HTTP_METHODS)}, or leave it out."))
     index = get_index()
     results = index.search(query, limit=limit, method=method)
     return {"ok": True, "count": len(results), "results": [ep.brief() for ep in results]}
@@ -333,9 +362,16 @@ async def _call(
     # has no record ID in it, so ownership could never be established from it.
     try:
         check_write(method, request_path, body, rt.tracker, confirm=confirm,
-                    declared_names=rt.index.name_fields(endpoint))
+                    declared_names=rt.index.name_fields(endpoint),
+                    unknown_field=rt.index.unknown_field(endpoint, body))
     except GuardViolation as exc:
         return _err(exc)
+
+    query, problem = rt.index.check_query(endpoint, query)
+    if problem:
+        return _err(InvalidArgument(problem))
+    # Where the spec declares no offset there are no pages to follow.
+    pages = "offset" in endpoint.query_params
 
     if (all_pages or count_only) and method.upper() != "GET":
         flag = "count_only" if count_only else "all_pages"
@@ -344,19 +380,18 @@ async def _call(
                          f"{method.upper()} returns a single result."}
 
     if count_only:
-        return await _count_all(rt, request_path, query)
+        return await _count_all(rt, request_path, query, pages=pages)
 
     if all_pages:
+        start = _query_int(query, "offset", 0) if pages else 0
         try:
-            records, truncated = await rt.client.get_all_pages(
-                request_path, query, max_records=MAX_AUTO_RECORDS
-            )
+            scan = await rt.client.scan(request_path, query, start=start, pages=pages,
+                                        max_records=MAX_AUTO_RECORDS)
         except BuildiumError as exc:
             return _err(exc)
         return _with_data(
-            {"ok": True, "count": len(records), "complete": not truncated,
-             "truncated_at": len(records) if truncated else None,
-             "pages_followed": True}, records, fields)
+            {"ok": True, "count": len(scan.records), **_completeness(scan, start=start),
+             "pages_followed": True}, scan.records, fields)
 
     try:
         resp = await rt.client.request(method, request_path, query=query, body=body)
@@ -370,8 +405,12 @@ async def _call(
     # A list is one page of a collection. Say so, or 50 of 240 leases reads as
     # all of them.
     if method.upper() == "GET" and isinstance(resp.data, list):
-        page = _list_result(resp.data, _query_int(query, "limit", DEFAULT_PAGE_SIZE),
-                            _query_int(query, "offset", 0), fields, total=resp.total)
+        if pages or resp.total is not None:
+            page = _list_result(resp.data, _query_int(query, "limit", DEFAULT_PAGE_SIZE),
+                                _query_int(query, "offset", 0), fields, total=resp.total)
+        else:
+            everything = len(resp.data)
+            page = _list_result(resp.data, everything, 0, fields, total=everything)
         return {"ok": True, "status": resp.status, **page}
 
     return _with_data({"ok": True, "status": resp.status}, resp.data, fields)
@@ -425,14 +464,27 @@ def _upload_refusal(source: Path) -> str | None:
                 "where credentials live (~/.ssh, ~/.aws, .env)")
     if resolved.suffix.lower() == ".env":
         return "files named *.env hold credentials"
-    env_files = {c.expanduser().resolve() for c in paths.env_file_candidates()}
-    if resolved in env_files:
-        return "it is one of this server's .env files"
+    # Compared as files, not as strings: on macOS another case, or a path
+    # through /System/Volumes/Data, names the same file and resolves unchanged.
+    config = get_runtime().config
+    for own in (*paths.env_file_candidates(), config.run_log, config.artifact_log):
+        if own is not None and _same_file(resolved, own):
+            return "it is one of this server's own .env or log files"
     for folder in (paths.config_dir(), paths.state_dir()):
-        folder = folder.expanduser().resolve()
-        if resolved.is_relative_to(folder):
+        folder = folder.expanduser()
+        if any(_same_file(parent, folder) for parent in resolved.parents) or (
+                # A second name for a file in there is a hard link.
+                resolved.stat().st_nlink > 1 and folder.is_dir()
+                and any(_same_file(resolved, f) for f in folder.rglob("*"))):
             return f"it is inside {folder}, where this server keeps its own configuration and logs"
     return None
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b.expanduser())
+    except OSError:
+        return False
 
 
 @mcp.tool(name="buildium_upload_file", annotations=WRITE_CAPABLE)
@@ -483,8 +535,17 @@ async def upload_file(
     if description:
         metadata["Description"] = description
 
+    # Only what this endpoint takes. The one for a bill has no Title, so a
+    # prefix in one would identify nothing.
+    resolved = rt.index.resolve_path("POST", upload_path)
+    assert resolved is not None, "an upload path is always in the spec"
+    endpoint, upload_path = resolved
+    metadata = {name: value for name, value in metadata.items()
+                if rt.index.unknown_field(endpoint, {name: value}) is None}
+
     try:
-        check_write("POST", upload_path, metadata, rt.tracker, confirm=False)
+        check_write("POST", upload_path, metadata, rt.tracker, confirm=False,
+                    declared_names=rt.index.name_fields(endpoint))
     except GuardViolation as exc:
         return _err(exc)
 
@@ -498,6 +559,9 @@ async def upload_file(
     except BuildiumError as exc:
         return _err(exc)
     return {"ok": True, **result, "title": title}
+
+
+_TAKEN = "{} already exists. Pass overwrite=true to replace it, or choose another name."
 
 
 class _DownloadRefused(ValueError):
@@ -587,13 +651,22 @@ async def download_file(
                      "buildium_get for other reads.",
         }
 
-    # An explicit location is checked before anything is fetched, so a
-    # refused path costs no request.
-    if save_to:
-        try:
-            _download_target(save_to, _default_download_name(file_id, ""))
-        except _DownloadRefused as exc:
-            return {"ok": False, "error": str(exc)}
+    # Checked before anything is fetched, so a location that cannot be used
+    # costs no request.
+    try:
+        target = _download_target(save_to, _default_download_name(file_id, ""))
+        taken = target.exists()
+        if not taken:
+            os.stat(target.parent)
+    except _DownloadRefused as exc:
+        return {"ok": False, "error": str(exc)}
+    except FileNotFoundError:
+        taken = False   # a folder inside the download folder, made when writing
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": f"Cannot save to {save_to or paths.download_dir()}: "
+                                      f"{exc}"}
+    if taken and save_to and not overwrite:
+        return {"ok": False, "error": _TAKEN.format(target)}
 
     try:
         data, content_type = await rt.client.download_file(path)
@@ -606,9 +679,7 @@ async def download_file(
     except _DownloadRefused as exc:
         return {"ok": False, "error": str(exc)}
     except FileExistsError:
-        return {"ok": False,
-                "error": f"{target} already exists. Pass overwrite=true to replace "
-                         "it, or choose another name."}
+        return {"ok": False, "error": _TAKEN.format(target)}
     except OSError as exc:
         return {"ok": False, "error": f"Downloaded {len(data)} bytes but could not "
                                       f"write them: {exc}"}
@@ -632,9 +703,27 @@ MAX_AUTO_RECORDS = 1000
 MAX_SCAN_RECORDS = 100_000
 
 
+def _completeness(scan: Scan, advice: str = "", start: int = 0) -> dict[str, Any]:
+    """The part of a result that says whether it is everything, and if not, why."""
+    read = len(scan.records)
+    out: dict[str, Any] = {
+        "complete": scan.complete,
+        "truncated_at": start + read if scan.stopped else None,
+    }
+    if start:
+        out["offset"] = start
+    if scan.stopped:
+        out["next_offset"] = start + read
+    if scan.problem:
+        # The advice is about records not reached, not about ones that moved.
+        out["truncation_note"] = f"{scan.problem} {advice}".strip() if scan.stopped \
+            else scan.problem
+    return out
+
+
 async def _count_all(
     rt: Runtime, path: str, query: dict[str, Any] | None,
-    exclude_fixtures: bool | None = None,
+    exclude_fixtures: bool | None = None, pages: bool = True,
 ) -> dict[str, Any]:
     """Follow every page and return only how many records there are.
 
@@ -647,22 +736,24 @@ async def _count_all(
     """
     prefix = rt.config.fixture_prefix
     try:
-        flags, truncated = await rt.client.get_all_pages(
-            path, query, page_size=1000, max_records=MAX_SCAN_RECORDS,
+        scan = await rt.client.scan(
+            path, query, max_records=MAX_SCAN_RECORDS, pages=pages,
             keep=lambda record: _is_fixture(record, prefix),
         )
     except BuildiumError as exc:
         return _err(exc)
+    flags = scan.records
 
     fixtures = sum(flags)
     result: dict[str, Any] = {
         "ok": True,
         "count": len(flags) - fixtures if exclude_fixtures else len(flags),
-        "complete": not truncated,
-        "truncated_at": len(flags) if truncated else None,
+        **_completeness(scan, "So the count is a lower bound. Narrow the query with a "
+                              "filter."),
         "pages_followed": True,
         "count_only": True,
     }
+    result.pop("next_offset", None)  # a count has no pages to ask for
     if fixtures:
         result["fixture_count"] = fixtures
         result["fixtures_excluded"] = bool(exclude_fixtures)
@@ -674,11 +765,6 @@ async def _count_all(
                    if exclude_fixtures is None else
                    "Pass exclude_fixtures=true to count only genuine data.")
             )
-    if truncated:
-        result["truncation_note"] = (
-            f"Stopped after {len(flags)} records with more remaining, so "
-            "the count is a lower bound. Narrow the query with a filter."
-        )
     return result
 
 
@@ -695,20 +781,17 @@ async def _get_list(
 
     if all_pages:
         try:
-            # Clamped: Buildium rejects a limit above 1000.
-            records, truncated = await rt.client.get_all_pages(
-                path, query, page_size=min(max(limit, 100), 1000),
-                max_records=MAX_AUTO_RECORDS,
-            )
+            scan = await rt.client.scan(path, query, start=offset,
+                                        max_records=MAX_AUTO_RECORDS)
         except BuildiumError as exc:
             return _err(exc)
+        records = scan.records
         real, fixtures = _split_fixtures(records, rt.config.fixture_prefix)
         kept = real if exclude_fixtures else records
         result: dict[str, Any] = {
             "ok": True,
             "count": len(kept),
-            "complete": not truncated,
-            "truncated_at": len(records) if truncated else None,
+            **_completeness(scan, start=offset),
             "pages_followed": True,
         }
         _with_data(result, kept, fields)
@@ -728,7 +811,12 @@ async def _get_list(
         resp = await rt.client.request("GET", path, query=query)
     except BuildiumError as exc:
         return _err(exc)
-    return _list_result(resp.data, limit, offset, fields,
+    rows = [] if resp.data is None else resp.data
+    if not isinstance(rows, list):
+        return _err(BuildiumError(
+            f"GET {path} should return a list and sent something else. Buildium may be "
+            "down for maintenance; try again later.", status=resp.status))
+    return _list_result(rows, limit, offset, fields,
                         fixture_prefix=rt.config.fixture_prefix,
                         exclude_fixtures=exclude_fixtures, total=resp.total)
 
@@ -885,6 +973,19 @@ async def list_tenants(limit: Limit = 50, offset: Offset = 0,
                            count_only=count_only)
 
 
+def _status_on(lease: dict[str, Any], tenant_id: Any) -> str | None:
+    """What a lease says of one of its tenants: Current, Future or MovedOut.
+
+    A lease names everyone ever on it. Someone who left and came back is there
+    twice, and is there.
+    """
+    entries = lease.get("Tenants")
+    statuses = [t.get("Status") for t in (entries if isinstance(entries, list) else [])
+                if isinstance(t, dict) and t.get("Id") == tenant_id]
+    return next((status for status in statuses if status != "MovedOut"),
+                statuses[0] if statuses else None)
+
+
 # Above this many leases the per-lease detail and the lease id lists are left
 # out. At roughly 250 bytes a lease, a few hundred is already more than an MCP
 # client will accept as one tool result; the counts stay, and those are what a
@@ -898,7 +999,7 @@ async def lease_roster(
     lease_id: Annotated[int | None, Field(description="Only this lease. Reads just that lease's unit: two requests however large the account.")] = None,
     property_id: PropertyId = None,
     lease_status: Annotated[str | None, Field(description='Only leases in this state: Active, Past or Future, or several separated by commas. Active is usually what "who lives here" means, and includes tenants who stayed on after their fixed term ended.')] = None,
-    limit: Annotated[int, Field(description="Page size used while reading tenants, 1-1000. It does not cap the roster.")] = 1000,
+    limit: Annotated[int, Field(ge=1, description="Page size used while reading tenants, 1-1000. It does not cap the roster.")] = 1000,
     exclude_fixtures: Annotated[bool, Field(description="Leave out tenants created by test tooling, whose names start with the fixture prefix (see buildium_health). When any are present the response says so either way.")] = False,
 ) -> dict[str, Any]:
     """Who is on which lease — the lease-to-tenant join, done in one call.
@@ -943,6 +1044,7 @@ async def lease_roster(
             query["unitids"] = unit_id
 
     prefix = rt.config.fixture_prefix
+    filtered = bool(statuses) or property_id is not None or lease_id is not None
 
     def wanted(lease: Any) -> bool:
         """A tenant arrives with every lease they have ever had, so matching
@@ -955,86 +1057,84 @@ async def lease_roster(
             return False
         return property_id is None or lease.get("PropertyId", property_id) == property_id
 
-    moved_out = 0
-
-    def has_left(lease: dict[str, Any], tenant_id: Any) -> bool:
-        """Whether this tenant moved out of a lease that others still hold.
-
-        A lease names everyone ever on it, and stays Active when one of several
-        tenants leaves. On a Past lease everyone has left, and they are the
-        answer to who was on it.
-        """
-        return lease.get("LeaseStatus") != "Past" and any(
-            isinstance(t, dict) and t.get("Id") == tenant_id and t.get("Status") == "MovedOut"
-            for t in lease.get("Tenants") or []
-        )
-
-    def compact(tenant: Any) -> tuple[dict[str, Any], list[int]] | None:
+    def compact(tenant: Any) -> tuple[dict[str, Any], list[tuple]] | None:
         """Keep what the roster needs, and drop the rest of a ~2.5 KB record
-        before the next page arrives."""
+        before the next page arrives. Each lease is (ID, its status, this
+        tenant's status on it)."""
         if not isinstance(tenant, dict):
             return None
+        names = (tenant.get("FirstName"), tenant.get("LastName"))
         person: dict[str, Any] = {
             "TenantId": tenant.get("Id"),
-            "Name": f"{tenant.get('FirstName', '')} {tenant.get('LastName', '')}".strip(),
+            "Name": " ".join(str(name) for name in names if name).strip(),
             "Email": tenant.get("Email"),
         }
         if _is_fixture(tenant, prefix):
             person["IsFixture"] = True
-        nonlocal moved_out
-        matching = [lease for lease in tenant.get("Leases") or [] if wanted(lease)]
-        lease_ids = [x["Id"] for x in matching if not has_left(x, tenant.get("Id"))]
-        moved_out += len(matching) - len(lease_ids)
+        leases = tenant.get("Leases")
+        found = [
+            (lease["Id"], lease.get("LeaseStatus"), _status_on(lease, tenant.get("Id")))
+            for lease in (leases if isinstance(leases, list) else []) if wanted(lease)
+        ]
         # Read, but not on any lease that was asked about.
-        if not matching and (statuses or property_id is not None or lease_id is not None):
+        if not found and filtered:
             return None
-        return person, lease_ids
+        return person, found
 
     # All pages, not one: a lease's tenants can sit anywhere in the tenant
     # list, so a single page undercounts every portfolio larger than it and
     # answers a lease_id question with an empty roster.
     try:
-        rows, truncated = await rt.client.get_all_pages(
+        scan = await rt.client.scan(
             "/v1/leases/tenants", query,
             page_size=min(max(limit, 1), 1000), max_records=MAX_SCAN_RECORDS,
             keep=compact,
         )
     except BuildiumError as exc:
         return _err(exc)
-    tenants_read = len(rows)
-    rows = [row for row in rows if row is not None]
 
-    fixture_tenants = 0
-    roster: dict[int, list[dict[str, Any]]] = {}
-    for person, lease_ids in rows:
-        if person.get("IsFixture"):
-            fixture_tenants += 1
-            if exclude_fixtures:
-                continue
-        for lid in lease_ids:
-            roster.setdefault(lid, []).append(person)
+    # Keyed by ID throughout: a tenant read twice, because the list shifted
+    # between pages, is still one tenant.
+    seen: dict[Any, dict[str, Any]] = {}
+    roster: dict[int, dict[Any, dict[str, Any]]] = {}
+    lease_states: dict[int, str | None] = {}
+    left: set[tuple[int, Any]] = set()
+    for person, found in (row for row in scan.records if row is not None):
+        tenant_id = person["TenantId"]
+        if person.get("IsFixture") and exclude_fixtures:
+            seen[tenant_id] = person
+            continue
+        staying = [item for item in found
+                   # Everyone has left a past lease, and they are who was on it.
+                   # Any other lease stays open when one of its tenants leaves.
+                   if item[2] != "MovedOut" or item[1] == "Past"]
+        left.update((item[0], tenant_id) for item in found if item not in staying)
+        if staying or not filtered:
+            seen[tenant_id] = person
+        for lid, lease_state, status in staying:
+            lease_states[lid] = lease_state
+            roster.setdefault(lid, {})[tenant_id] = (
+                {**person, "Status": status} if status else person)
 
+    fixture_tenants = sum(1 for person in seen.values() if person.get("IsFixture"))
     multi = sorted(k for k, v in roster.items() if len(v) > 1)
-    fixture_leases = sorted(
-        k for k, v in roster.items()
-        if len(v) > 1 and any(t.get("IsFixture") for t in v)
-    )
-
-    genuine_multi = [k for k in multi if k not in fixture_leases]
+    genuine_multi = [k for k in multi
+                     if sum(not t.get("IsFixture") for t in roster[k].values()) > 1]
     detail = len(roster) <= ROSTER_DETAIL_MAX_LEASES
 
     out: dict[str, Any] = {
         "ok": True,
-        "complete": not truncated,
-        "truncated_at": tenants_read if truncated else None,
+        **_completeness(scan, "So leases may be missing or undercounted. Pass property_id "
+                              "to narrow the query."),
         "lease_count": len(roster),
-        "tenants_seen": len(rows),
+        "tenants_seen": len(seen),
         "multi_tenant_lease_count": len(multi),
     }
     if detail:
         out["multi_tenant_leases"] = multi
         out["roster"] = [
-            {"LeaseId": k, "TenantCount": len(v), "Tenants": v}
+            {"LeaseId": k, "LeaseStatus": lease_states[k], "TenantCount": len(v),
+             "Tenants": list(v.values())}
             for k, v in sorted(roster.items())
         ]
     else:
@@ -1043,17 +1143,17 @@ async def lease_roster(
         out["roster_omitted"] = True
         out["roster_note"] = (
             f"{len(roster)} leases is too many to list in one result, so only "
-            "the counts are included. Pass property_id or lease_id for lease "
-            "ids and names."
+            "the counts are included. Narrow it with property_id, lease_status or "
+            "lease_id for lease ids and names."
         )
-    if moved_out:
-        out["moved_out_excluded"] = moved_out
-    if truncated:
-        out["truncation_note"] = (
-            f"Stopped after {tenants_read} tenants with more remaining, so "
-            "leases whose tenants lie past that point are missing or "
-            "undercounted. Pass property_id to narrow the query."
+    if lease_id is not None and not roster and isinstance(lease.data, dict):
+        out["roster_note"] = (
+            f"Lease {lease_id} exists: it is {lease.data.get('LeaseStatus')}, at "
+            f"property {lease.data.get('PropertyId')}. No tenant on it matches the "
+            "other filters, or everyone on it has moved out."
         )
+    if left:
+        out["moved_out_excluded"] = len(left)
     if fixture_tenants:
         out["fixture_tenants"] = fixture_tenants
         out["fixtures_excluded"] = exclude_fixtures
@@ -1062,9 +1162,9 @@ async def lease_roster(
             if detail:
                 out["multi_tenant_leases_excluding_fixtures"] = genuine_multi
             out["fixture_note"] = (
-                f"{fixture_tenants} of {len(rows)} tenants are test fixtures "
-                f"(name starts with {prefix!r}), and {len(fixture_leases)} of the "
-                f"{len(multi)} multi-tenant leases exist only because of them. "
+                f"{fixture_tenants} of {len(seen)} tenants are test fixtures "
+                f"(name starts with {prefix!r}), and {len(multi) - len(genuine_multi)} of "
+                f"the {len(multi)} multi-tenant leases exist only because of them. "
                 "Counting genuine portfolio data means using "
                 "multi_tenant_lease_count_excluding_fixtures, or passing "
                 "exclude_fixtures=true."

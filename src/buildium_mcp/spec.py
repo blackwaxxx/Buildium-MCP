@@ -36,16 +36,18 @@ _PLACEHOLDER_RE = re.compile(r"\{[A-Za-z0-9_]+\}")
 
 _STOPWORDS = frozenset(
     "a all an and are at by do does for from has have how i in is it list me my of on "
-    "or our show that the their they this to what when where which who with".split()
+    "or our show that the their they this to what when where which who with write".split()
 )
 
 # Words people use for things Buildium calls something else. Keys are stemmed;
 # each value is one or more words that must all describe the endpoint.
 _SYNONYMS: dict[str, tuple[str, ...]] = {
     "arrear": ("outstanding balance",),
+    "chart": ("gl account",),
     "debt": ("outstanding balance",),
     "delinquency": ("outstanding balance",),
     "delinquent": ("outstanding balance",),
+    "document": ("file",),
     "fee": ("charge",),
     "invoice": ("bill",),
     "landlord": ("owner",),
@@ -54,12 +56,14 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "overdue": ("outstanding balance",),
     "owe": ("outstanding balance",),
     "owed": ("outstanding balance",),
+    "pay": ("payment",),
+    "photo": ("image",),
     "property": ("rental",),
     "repair": ("work order",),
     "rent": ("lease",),
     "renter": ("tenant",),
     "resident": ("tenant",),
-    "unpaid": ("outstanding balance",),
+    "unpaid": ("outstanding balance", "bill"),
 }
 
 
@@ -131,6 +135,9 @@ class Endpoint:
     deprecated: bool = False
     # Path parameters that are words rather than numeric IDs.
     text_params: frozenset[str] = frozenset()
+    # Query parameters by name, with the values each accepts, if listed.
+    query_params: dict[str, tuple[str, ...]] = field(
+        repr=False, compare=False, default_factory=dict)
     _path_tokens: frozenset[str] = field(repr=False, default=frozenset())
     _search_tokens: frozenset[str] = field(repr=False, default=frozenset())
     _field_tokens: frozenset[str] = field(repr=False, default=frozenset())
@@ -230,6 +237,10 @@ class SpecIndex:
                         p["name"] for p in params if p.get("in") == "path"
                         and self._follow(p.get("schema") or {}).get("type") == "string"
                     ),
+                    query_params={
+                        p["name"]: self._enum(p.get("schema") or {})
+                        for p in params if p.get("in") == "query"
+                    },
                     _path_tokens=frozenset(map(_stem, _tokenize(path))),
                     _search_tokens=tokens,
                     _field_tokens=frozenset(self._property_tokens(
@@ -293,7 +304,100 @@ class SpecIndex:
         pattern = _WORD_RE if template[1:-1] in ep.text_params else _ID_RE
         return pattern.fullmatch(segment) is not None
 
+    # -- query parameters --------------------------------------------------
+
+    def _enum(self, schema: dict[str, Any]) -> tuple[str, ...]:
+        schema = self._follow(schema)
+        values = schema.get("enum") or self._follow(schema.get("items") or {}).get("enum")
+        return tuple(str(v) for v in values or ())
+
+    @staticmethod
+    def check_query(
+        ep: Endpoint, query: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], str | None]:
+        """(the query as Buildium will read it, what is wrong with it or None).
+
+        Buildium ignores a parameter it does not know, and returns everything:
+        asked for leaseids=5 it sent all 240 leases, and for LeaseStatuses, in
+        that case, the same. A value outside the listed ones is ignored too, or
+        matches nothing. None of that is visible in the reply.
+        """
+        names = {name.lower(): name for name in ep.query_params}
+        # Harmless where they are not declared: such an endpoint returns
+        # everything, and is reported as doing so.
+        names.setdefault("limit", "limit")
+        names.setdefault("offset", "offset")
+        clean: dict[str, Any] = {}
+        for given, value in (query or {}).items():
+            if value is None:
+                continue
+            name = names.get(str(given).lower())
+            if name is None:
+                valid = ", ".join(sorted(ep.query_params)) or "none"
+                return {}, (f"{given!r} is not a query parameter of {ep.key}. Buildium "
+                            "ignores one it does not know and returns unfiltered "
+                            f"results. Parameters: {valid}.")
+            if name in clean:
+                return {}, f"{name!r} is given more than once, in different cases."
+            allowed = ep.query_params.get(name) or ()
+            values = value if isinstance(value, (list, tuple)) else str(value).split(",")
+            for item in values if allowed else ():
+                if str(item).strip().lower() not in {a.lower() for a in allowed}:
+                    return {}, (f"{item!r} is not a value {name!r} accepts on {ep.key}. "
+                                "Buildium would ignore it or match nothing, without "
+                                f"saying so. Values: {', '.join(allowed)}.")
+            clean[name] = value
+        return clean, None
+
     # -- body fields -------------------------------------------------------
+
+    def unknown_field(self, ep: Endpoint, body: Any) -> str | None:
+        """The first thing in `body` this endpoint's schema does not have, as a
+        path like 'Tenants[0].Nickname', or None. Case matters."""
+        op = self.spec["paths"][ep.path][ep.method]
+        content = self._follow(op.get("requestBody") or {}).get("content") or {}
+        media = content.get("application/json") or next(iter(content.values()), {})
+        pending: list[tuple[str, Any, Any]] = [("", body, media.get("schema") or {})]
+        while pending:
+            where, value, schema = pending.pop()
+            properties, items, is_open = self._shape(schema)
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    path = f"{where}.{key}" if where else str(key)
+                    if key in properties:
+                        pending.append((path, child, properties[key]))
+                    elif not is_open:
+                        return path
+            elif isinstance(value, list):
+                if items is None:
+                    return f"{where or 'the body'}, given as a list,"
+                pending.extend((f"{where}[{i}]", v, items) for i, v in enumerate(value))
+        return None
+
+    def _shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
+        """(properties, item schema, whether undescribed keys are expected)."""
+        properties: dict[str, Any] = {}
+        items = None
+        is_open = False
+        pending, seen = [schema], set()
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, dict):
+                continue
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                if ref not in seen:
+                    seen.add(ref)
+                    pending.append(self._deref(ref))
+                continue
+            properties.update(node.get("properties") or {})
+            items = node.get("items", items)
+            is_open = is_open or bool(node.get("additionalProperties")) or (
+                node.get("type") == "object" and "properties" not in node
+                and node.get("additionalProperties") is None)
+            for keyword in ("allOf", "oneOf", "anyOf"):
+                pending.extend(node.get(keyword) or [])
+        return properties, items, is_open
 
     def name_fields(self, ep: Endpoint) -> frozenset[str]:
         """Where this endpoint's request body has a human-readable name.
@@ -362,7 +466,8 @@ class SpecIndex:
 
         A word counts most in the path, slightly less in the summary, tag or
         operation ID, less again through a synonym, and a little where it only
-        names a field the endpoint returns or accepts. Rare words outweigh
+        names a field the endpoint returns or accepts, where it also carries the
+        least weight. Rare words outweigh
         common ones: in "tenant balance", half the API is about tenants. Exact
         substring hits on the path are boosted, since callers usually know
         roughly what resource they want ("lease transactions", "work orders").
@@ -380,7 +485,7 @@ class SpecIndex:
         rows = {word: [self._word_score(ep, word, joined.get(word)) for ep in candidates]
                 for word in dict.fromkeys(words)}
         weights = {word: math.log(1 + len(candidates) / (sum(s >= 0.5 for s in row)
-                                                         or sum(s > 0 for s in row) or 1))
+                                                         or len(candidates)))
                    for word, row in rows.items()}
         q_lower = query.lower().strip()
         scored: list[tuple[float, Endpoint]] = []
