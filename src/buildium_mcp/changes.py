@@ -847,8 +847,9 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
     settled = _settle(wanted, current, missing) if now is not None else wanted
     body = fit(_drop_dead_ids(settled, current), change["before"])
     if change["path"].endswith("/sharing"):
-        # Every kind of file's settings are shown, and only this file's kind taken.
-        body = {k: v for k, v in body.items() if wanted.get(k) != current.get(k)}
+        # Every kind of file's settings are shown, mirroring each other, and only
+        # this file's own are taken: what the change named.
+        body = {k: v for k, v in body.items() if isinstance(sent, dict) and k in sent}
     renewed = _drop_dead_ids(settled, current) != settled and "/customfields/definitions/" in change["path"]
     if change["method"] == "PATCH":
         # A PATCH touches only what it names, and so does its reverse.
@@ -907,6 +908,19 @@ def hidden_fields(index: SpecIndex, change: dict[str, Any]) -> list[str]:
         return missing
     named = {str(k).lower() for k in change.get("body") or {}}
     return [name for name in missing if _top(name).lower() in named]
+
+
+def left_no_trace(index: SpecIndex, change: dict[str, Any]) -> bool:
+    """Whether an edit asked for something new and the record reads as before."""
+    before, after, sent = (change.get(k) for k in ("before", "after", "body"))
+    if before is None or after is None or not isinstance(sent, dict) or (
+            edited_differences(index, change, before, after)):
+        return False
+    had = view(index, change, before, as_shown=True)
+    had = {str(k).lower(): v for k, v in had.items()} if isinstance(had, dict) else {}
+    return any(str(k).lower() in had and had[str(k).lower()] != v
+               and not (v in _EMPTY and had[str(k).lower()] in _EMPTY)
+               for k, v in sent.items())
 
 
 def strangers(index: SpecIndex, change: dict[str, Any], now: Any) -> list[str]:

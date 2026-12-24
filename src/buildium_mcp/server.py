@@ -11,6 +11,7 @@ alongside others; bare names like `health` would collide.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
@@ -489,6 +490,12 @@ def created_fixtures() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+# In the sandbox, one edit in ten that came within a second or so of another to the
+# same record was answered with a 200 and dropped.
+UNDO_RETRIES = 2
+UNDO_RETRY_S = 2.0
+
+
 async def _read_state(rt: Runtime, path: str, query: dict[str, Any]) -> Any:
     """A record as it is now, whole, or None if there is none."""
     resolved = rt.index.resolve_path("GET", path)
@@ -636,6 +643,11 @@ async def _write(
         outcome.update(seen)
     change = {"id": change_id, "host": rt.config.host, "account": log.account,
               **entry, **outcome}
+    if not undoes and not problem and outcome["result"] == changes.DONE and (
+            changes.left_no_trace(rt.index, change)):
+        problem = ("Buildium answered that this was done, but the record reads the same as "
+                   "before. It sometimes drops an edit that follows another closely. Look at "
+                   "the record, and send the edit again if it is not there.")
     return reply, {"id": change_id, **_undo_outlook(rt, change),
                    **({"warning": problem} if problem else {})}
 
@@ -897,16 +909,37 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
         out["next"] = "Nothing was sent. Call again with confirm=true to do this."
         return out
 
-    reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
-                               upload=upload, undoes=change_id, expected=now)
-    done = rt.changes.get(made["id"])
+    switch = plan.path.endswith("activationrequest")
+
+    def ignored(done: dict[str, Any]) -> bool:
+        """Buildium took it, and the record is as it was a moment ago."""
+        after = done.get("after")
+        if done["result"] != changes.DONE or after is None or now is None:
+            return False
+        if switch:
+            return after.get("IsActive") == now.get("IsActive")
+        return (edit and not changes.edited_differences(rt.index, change, now, after)
+                and bool(changes.edited_differences(rt.index, change, after, before)))
+
+    for attempt in range(1 + UNDO_RETRIES):
+        if attempt:
+            await asyncio.sleep(UNDO_RETRY_S)
+        reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
+                                   upload=upload, undoes=change_id, expected=now)
+        done = rt.changes.get(made["id"])
+        if not ignored(done):
+            break
+    else:
+        out.setdefault("notes", []).append(
+            f"Buildium accepted this {1 + UNDO_RETRIES} times and the record did not change. "
+            "Try again later, or put it back in Buildium itself.")
     if done["result"] != changes.DONE:
         return {**_err(rt.client.not_json(plan.path, reply.status, plan.method)),
                 "change": {"id": made["id"], "result": done["result"]}}
     out.update(applied=True, change=made)
     if isinstance(reply, Response) and plan.method == "POST" and isinstance(reply.data, dict):
         out["new_id"] = reply.data.get("Id")
-    if plan.path.endswith("activationrequest") and done.get("after"):
+    if switch and done.get("after"):
         out["matches_original"] = done["after"].get("IsActive") == before.get("IsActive")
     if edit:
         if "after_error" in done:

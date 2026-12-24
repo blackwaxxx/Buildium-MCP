@@ -182,3 +182,100 @@ async def test_a_withheld_deposit_keeps_the_account_the_edit_named(start):
     result = await undo(await edit(path, body=given))
     assert body(fake, "PUT") == {**given, "Memo": "old"}
     assert "DepositLiabilityGLAccountId" in result["not_restored"]
+
+
+async def test_sharing_mirrored_to_other_kinds_is_undone_with_the_one_that_was_sent(start):
+    path = "/v1/files/4/sharing"
+    fake = start({path: {"Rental": {"RentalOwners": False}, "Lease": {"RentalOwners": False}}})
+
+    def put(request):
+        sent = json.loads(request.content)
+        if set(sent) != {"Rental"}:
+            return httpx.Response(422, json={
+                "UserMessage": "Can only update Rental file settings due to the file type."})
+        fake.records[path] = {"Rental": sent["Rental"], "Lease": sent["Rental"]}
+        return ok({})
+
+    fake.on["PUT", path] = put
+    result = await undo(await edit(path, body={"Rental": {"RentalOwners": True}}))
+    assert result["ok"] is True and result["matches_original"] is True
+
+
+# -- a write Buildium says it made, and did not -------------------------------------
+
+
+GROUP = "/v1/propertygroups/3"
+
+
+def forgetful(fake, *, times):
+    """Answers 200 and keeps the old record, as the sandbox did for one edit in ten
+    that came right after another."""
+    left = [times]
+
+    def put(request):
+        if left[0]:
+            left[0] -= 1
+        else:
+            fake.records[GROUP] = {**fake.records[GROUP], **json.loads(request.content)}
+        return ok(json.loads(request.content))
+
+    fake.on["PUT", GROUP] = put
+
+
+async def test_an_undo_buildium_ignored_is_sent_again(start):
+    fake = start({GROUP: {"Id": 3, "Name": "old"}})
+    made = await edit(GROUP, body={"Name": "new"})
+    forgetful(fake, times=1)
+    result = await undo(made)
+    assert result["matches_original"] is True and fake.records[GROUP]["Name"] == "old"
+    assert len(fake.sent("PUT")) == 3
+
+
+async def test_an_undo_buildium_keeps_ignoring_says_so(start):
+    fake = start({GROUP: {"Id": 3, "Name": "old"}})
+    made = await edit(GROUP, body={"Name": "new"})
+    forgetful(fake, times=99)
+    result = await undo(made)
+    assert result["matches_original"] is False
+    assert any("did not change" in note for note in result["notes"])
+    assert len(fake.sent("PUT")) == 4, "the edit, the undo, and two more tries"
+
+
+async def test_an_undo_is_not_sent_again_over_somebody_elses_edit(start):
+    fake = start({GROUP: {"Id": 3, "Name": "old"}})
+    made = await edit(GROUP, body={"Name": "new"})
+    fake.on["PUT", GROUP] = lambda r: fake.records[GROUP].update(Name="theirs") or ok({})
+    result = await undo(made)
+    assert result["matches_original"] is False and len(fake.sent("PUT")) == 2
+
+
+async def test_an_edit_that_left_no_trace_is_pointed_out(start):
+    fake = start({GROUP: {"Id": 3, "Name": "old"}})
+    forgetful(fake, times=1)
+    ignored = await edit(GROUP, body={"Name": "new"})
+    assert ignored["ok"] is True and "reads the same as before" in ignored["change"]["warning"]
+    taken = await edit(GROUP, body={"Name": "new"})
+    assert "warning" not in taken["change"]
+
+
+async def test_an_edit_that_asked_for_nothing_new_is_not(start):
+    start({GROUP: {"Id": 3, "Name": "old"}})
+    made = await edit(GROUP, body={"Name": "old"})
+    assert "warning" not in made["change"]
+
+
+async def test_an_ignored_switch_is_sent_again(start):
+    fake = start({"/v1/rentals/6": {"Id": 6, "IsActive": True}})
+    fake.on["POST", "/v1/rentals/6/inactivationrequest"] = lambda r: (
+        fake.records["/v1/rentals/6"].update(IsActive=False) or httpx.Response(204))
+    tries = []
+
+    def reactivate(_request):
+        tries.append(1)
+        if len(tries) > 1:
+            fake.records["/v1/rentals/6"].update(IsActive=True)
+        return httpx.Response(204)
+
+    fake.on["POST", "/v1/rentals/6/reactivationrequest"] = reactivate
+    result = await undo(await edit("/v1/rentals/6/inactivationrequest", "POST", {}))
+    assert result["matches_original"] is True and len(tries) == 2

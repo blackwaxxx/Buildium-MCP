@@ -54,6 +54,10 @@ def _isolated_config(monkeypatch, tmp_path):
     # that configures a broken server would poison every test after it.
     from buildium_mcp import runtime
 
+    from buildium_mcp import server
+
+    monkeypatch.setattr(server, "UNDO_RETRY_S", 0)
+
     runtime.reset()
     yield
     runtime.reset()

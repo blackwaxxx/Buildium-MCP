@@ -18,7 +18,7 @@ SAFETY
   - nothing that sends a message is called, and no switch that would is on. Tasks
     need somebody to be assigned to, and go to the account's first active user.
 
-Groups run side by side in their own processes, four at a time. What each did is
+Groups run side by side in their own processes, three at a time. What each did is
 in sandbox-state/, with a change log of its own.
 """
 
@@ -47,7 +47,7 @@ P = "ZZ-MCPTEST-"
 TODAY = date.today()
 ADDRESS = {"AddressLine1": "1 Test Way", "City": "Boston", "State": "MA",
            "PostalCode": "02110", "Country": "UnitedStates"}
-AT_ONCE = 4
+AT_ONCE = 3  # five went over the rate limit, ten requests a second
 
 # Not called, whatever else runs. Everything else without a result is reported
 # as missing, not as skipped.
@@ -289,7 +289,9 @@ class Live:
             now = await self.get(state)
             left = ([("the record", None, "could not be read")] if now is None
                     else self.changed(now, before))
-            self.note(op, "failed" if left else "passed", {
+            # What it said it could not put back is not a broken promise.
+            stated = left and result.get("not_restored") and result["matches_original"] is not True
+            self.note(op, "stated" if stated else "failed" if left else "passed", {
                 "edit": what, "touched": touched[:12],
                 **({"not_back": left[:6]} if left else {}),
                 **({"not_restored": result["not_restored"]} if result.get("not_restored")
@@ -494,10 +496,10 @@ async def rental(live: Live) -> None:
         "DisplayInfoInResidentCenter": True, "DisplayCompanyAddress": False,
         "PaymentInstructions": "test"}})
     contact = await live.create("/v1/rentals/units/listingcontacts", {
-        "Name": f"{P}contact", "Email": "contact@example.com", "PhoneNumber": "617-555-0100"})
+        "Name": f"{P}contact-{c['stamp']}", "Email": "contact@example.com", "PhoneNumber": "617-555-0100"})
     if contact:
         await live.edit(f"/v1/rentals/units/listingcontacts/{contact['record']['Id']}",
-                        {"Name": f"{P}contact2"}, also={"Email": "contact@example.com"})
+                        {"Name": f"{P}contact2-{c['stamp']}"}, also={"Email": "contact@example.com"})
         listing = {"AvailableDate": (TODAY + timedelta(days=60)).isoformat(), "Rent": 1100,
                    "Deposit": 500, "LeaseTerms": "1 year", "IsManagedExternally": False,
                    "ContactId": contact["record"]["Id"]}
@@ -764,7 +766,7 @@ async def association(live: Live) -> None:
         "Date": TODAY.isoformat(), "CreditType": "WaiveUnpaid", "Lines": [line]})
     request = await live.create("/v1/associations/ownershipaccounts/architecturalrequests", {
         "AssociationId": c["association"], "OwnershipAccountId": c["ownership"],
-        "Name": f"{P}request", "SubmittedDateTime": f"{TODAY}T00:00:00Z", "Status": "New",
+        "Name": f"{P}request-{c['stamp']}", "SubmittedDateTime": f"{TODAY}T00:00:00Z", "Status": "New",
         "Decision": "Pending"})
     if request:
         folder = ("/v1/associations/ownershipaccounts/architecturalrequests/"
@@ -1099,6 +1101,7 @@ def report() -> int:
         never = next((why for pattern, why in NEVER if re.search(pattern, ep.path)), None)
         state = ("not called: " + never if never and not states else
                  "FAILED" if "failed" in states else
+                 "undone, but for what it said it could not" if states & {"stated"} else
                  "passed in part, see below" if "passed" in states and len(states) > 1 else
                  "passed" if "passed" in states else
                  "refused by Buildium" if "refused" in states else
