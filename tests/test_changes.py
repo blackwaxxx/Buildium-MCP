@@ -629,3 +629,270 @@ def test_empty_is_empty_however_buildium_writes_it():
     assert differences({"a": None, "b": []}, {"a": "", "c": {}}) == []
     assert differences({"a": 0}, {"a": None}) == [("a", 0, None)]
     assert differences({"a": False}, {"a": None}) == [("a", False, None)]
+
+
+# -- found by review ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("provider, kept", [("None", True), (None, True), ("YouTube", False)])
+async def test_an_image_buildium_hosts_is_kept_before_it_is_deleted(
+        start, storage, provider, kept):
+    """The spec's word for "hosted here" is the text "None"."""
+    path = "/v1/rentals/9/images/40"
+    fake = start({path: {"Id": 40, "PhysicalFileName": "k.jpg", "Provider": provider}})
+    fake.on["POST", f"{path}/downloadrequests"] = httpx.Response(
+        201, json={"DownloadUrl": "https://s3.example/old"})
+    gone = await edit(path, "DELETE", {}, confirm=True)
+    assert (gone["change"]["undo"] == "available") is kept
+
+
+async def test_a_long_list_is_recorded_whole(start):
+    """Buildium sends fifty at a time unless asked for more."""
+    fake = start({})
+    vendors = [{"Id": i} for i in range(1, 81)]
+    path = "/v1/rentals/9/vendors"
+
+    def page(request):
+        limit = int(request.url.params.get("limit", 50))
+        offset = int(request.url.params.get("offset", 0))
+        return httpx.Response(200, json=vendors[offset:offset + limit],
+                              headers={"X-Total-Count": str(len(vendors))})
+
+    def put(request):
+        vendors[:] = [{"Id": i} for i in json.loads(request.content)["VendorIds"]]
+        return httpx.Response(200, json=vendors[:50])
+
+    fake.on["GET", path], fake.on["PUT", path] = page, put
+    change = (await edit(path, body={"VendorIds": [1]}))["change"]["id"]
+    await server.undo_change(change, confirm=True)
+    assert len(vendors) == 80
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_a_record_that_cannot_be_found_is_not_changed(start, method):
+    """Its undo would have been to delete it: there was "nothing here before"."""
+    fake = start({})
+    fake.on[method, "/v1/inventoryasset/7"] = httpx.Response(200, json={"Id": 7})
+    result = await edit("/v1/inventoryasset/7", method, {"Name": "x"}, confirm=True)
+    assert result["ok"] is False and result["status"] == 404
+    assert not fake.sent(method)
+
+
+async def test_an_undo_that_got_no_answer_can_be_tried_again(start):
+    fake = start({"/v1/vendors/5": VENDOR})
+    change = (await edit())["change"]["id"]
+
+    def timeout(_request):
+        raise httpx.ReadTimeout("slow")
+
+    fake.on["PUT", "/v1/vendors/5"] = timeout
+    assert (await server.undo_change(change, confirm=True))["ok"] is False
+    del fake.on["PUT", "/v1/vendors/5"]
+    assert (await server.undo_change(change, confirm=True))["ok"] is True
+    assert fake.records["/v1/vendors/5"]["CompanyName"] == "Old Plumbing"
+
+
+async def test_a_recreation_that_got_no_answer_is_not_repeated(start):
+    """The new record has an ID nobody saw, so a second try could make two."""
+    fake = start({"/v1/associations/3/boardmembers/8": {"Id": 8, "StartDate": "2026-01-01"}})
+    gone = await edit("/v1/associations/3/boardmembers/8", "DELETE", {}, confirm=True)
+
+    def timeout(_request):
+        raise httpx.ReadTimeout("slow")
+
+    fake.on["POST", "/v1/associations/3/boardmembers"] = timeout
+    await server.undo_change(gone["change"]["id"], confirm=True)
+    result = await server.undo_change(gone["change"]["id"], confirm=True)
+    assert result["ok"] is False and "never got an answer" in result["error"]
+    assert len(fake.sent("POST")) == 1
+
+
+async def test_a_signed_upload_url_is_not_recorded(start):
+    fake = start({})
+    fake.on["POST", "/v1/bills/9/files/uploads"] = httpx.Response(201, json={
+        "UploadUrl": "https://s3.example/x?sig=SIGNED", "PhysicalFileName": "abc.pdf",
+        "Headers": {"x-amz-security-token": "TOKEN"}})
+    await edit("/v1/bills/9/files/uploads", "POST", {"FileName": "a.pdf"})
+    text = runtime.get_runtime().config.change_log.read_text()
+    assert "SIGNED" not in text and "TOKEN" not in text and "abc.pdf" in text
+
+
+@pytest.mark.parametrize("where", ["{tmp}/id_rsa", "../../id_rsa", "link"])
+async def test_an_undo_uploads_only_from_its_own_folder(start, storage, tmp_path, where):
+    record = {"Id": 40, "Title": "invoice.pdf", "PhysicalFileName": "abc.pdf"}
+    fake = start({"/v1/bills/9/files/40": record})
+    fake.on["POST", "/v1/bills/9/files/40/downloadrequest"] = httpx.Response(
+        201, json={"DownloadUrl": "https://s3.example/old"})
+    gone = await edit("/v1/bills/9/files/40", "DELETE", {}, confirm=True)
+    fake.on["POST", "/v1/bills/9/files/uploads"] = httpx.Response(
+        201, json={"UploadUrl": "https://s3.example/new", "PhysicalFileName": "def.pdf"})
+    (tmp_path / "id_rsa").write_text("PRIVATE")
+    if where == "link":
+        (paths.deleted_files_dir() / "link").symlink_to(tmp_path / "id_rsa")
+    log = runtime.get_runtime().config.change_log
+    lines = log_lines()
+    lines[0]["saved_file"] = where.format(tmp=tmp_path)
+    log.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    result = await server.undo_change(gone["change"]["id"], confirm=True)
+    assert result["ok"] is False and b"PRIVATE" not in storage.values()
+
+
+async def test_the_copy_is_dropped_if_buildium_refuses_the_delete(start, storage):
+    fake = start({"/v1/bills/9/files/40": {"Id": 40, "PhysicalFileName": "abc.pdf"}})
+    fake.on["POST", "/v1/bills/9/files/40/downloadrequest"] = httpx.Response(
+        201, json={"DownloadUrl": "https://s3.example/old"})
+    fake.on["DELETE", "/v1/bills/9/files/40"] = httpx.Response(422, json={})
+    await edit("/v1/bills/9/files/40", "DELETE", {}, confirm=True)
+    assert not list(paths.deleted_files_dir().iterdir())
+
+
+async def test_a_call_cancelled_after_the_answer_keeps_the_answer(start):
+    import asyncio
+    fake = start({})
+    reached = asyncio.Event()
+    path = "/v1/associations/3/boardmembers"
+    client = runtime.get_runtime().client
+    real = client.request
+
+    async def request(method, where, **kw):
+        if method == "GET" and where.startswith(path):
+            reached.set()
+            await asyncio.sleep(60)
+        return await real(method, where, **kw)
+
+    client.request = request
+    task = asyncio.create_task(edit(path, "POST", {"BoardPositionType": "President"}))
+    await reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    client.request = real
+    change = server.list_changes()["changes"][0]
+    assert change["result"] == "done" and change["undo"] == "available"
+    assert len(fake.sent("POST")) == 1
+
+
+async def test_account_numbers_are_not_shown_whole(start):
+    bank = {"Id": 2, "Name": "Old", "AccountNumber": "****7890",
+            "AccountNumberUnmasked": "1234567890", "RoutingNumber": "021000021"}
+    fake = start({"/v1/bankaccounts/2": bank})
+    change = (await edit("/v1/bankaccounts/2", body={"Name": "New"}))["change"]["id"]
+    shown = json.dumps(server.list_changes(change_id=change))
+    shown += json.dumps(await server.undo_change(change))
+    assert "1234567890" not in shown and "021000021" not in shown and "7890" in shown
+    await server.undo_change(change, confirm=True)
+    assert json.loads(fake.sent("PUT")[-1].content)["AccountNumber"] == "1234567890"
+
+
+async def test_a_slow_write_does_not_hold_up_another_record(start):
+    import asyncio
+    fake = start({"/v1/vendors/5": VENDOR, "/v1/vendors/6": {**VENDOR, "Id": 6}})
+    client = runtime.get_runtime().client
+    real, hold = client.request, asyncio.Event()
+
+    async def request(method, where, **kw):
+        if where == "/v1/vendors/5" and method == "PUT":
+            await hold.wait()
+        return await real(method, where, **kw)
+
+    client.request = request
+    slow = asyncio.create_task(edit())
+    await asyncio.sleep(0)
+    done = await asyncio.wait_for(edit("/v1/vendors/6"), 2)
+    assert done["ok"] is True and not slow.done()
+    hold.set()
+    assert (await slow)["ok"] is True
+    assert len(fake.sent("PUT")) == 2
+
+
+async def test_an_edit_made_during_an_undo_is_not_overwritten(start):
+    fake = start({"/v1/vendors/5": VENDOR})
+    change = (await edit())["change"]["id"]
+    client = runtime.get_runtime().client
+    real, reads = client.request, []
+
+    async def request(method, where, **kw):
+        answer = await real(method, where, **kw)
+        if method == "GET":
+            reads.append(where)
+            if len(reads) == 1:  # after the undo looked, before it wrote
+                fake.records["/v1/vendors/5"] = {
+                    **fake.records["/v1/vendors/5"], "Comments": "a colleague's"}
+        return answer
+
+    client.request = request
+    result = await server.undo_change(change, confirm=True)
+    assert result["ok"] is False and "Comments" in result["error"]
+    assert fake.records["/v1/vendors/5"]["Comments"] == "a colleague's"
+
+
+async def test_two_servers_do_not_undo_one_change_twice(start):
+    fake = start({"/v1/associations/3/boardmembers/8": {"Id": 8, "StartDate": "2026-01-01"}})
+    gone = await edit("/v1/associations/3/boardmembers/8", "DELETE", {}, confirm=True)
+    with runtime.get_runtime().changes.sole_undo():  # another process, undoing
+        result = await server.undo_change(gone["change"]["id"], confirm=True)
+    assert result["ok"] is False and "another" in result["error"].lower()
+    assert not fake.sent("POST")
+    assert (await server.undo_change(gone["change"]["id"], confirm=True))["ok"] is True
+
+
+async def test_a_create_edited_since_is_kept_even_if_it_was_never_read_back(start):
+    fake = start({})
+    path = "/v1/associations/3/boardmembers"
+    fake.on["GET", f"{path}/901"] = httpx.Response(500, json={})
+    made = await edit(path, "POST", {"BoardPositionType": "President"})
+    del fake.on["GET", f"{path}/901"]
+    fake.records[f"{path}/901"]["BoardPositionType"] = "Secretary"
+    result = await server.undo_change(made["change"]["id"], confirm=True)
+    assert result["ok"] is False and not fake.sent("DELETE")
+
+
+@pytest.mark.parametrize("line", [
+    '{"id": "a"}', '{"id": 5}', "[]", "null", '"x"', "[" * 100_000,
+    '{"id": "a", "ts": "t", "host": "h", "account": "a", "method": "PUT", "path": 5}',
+    '{"id": "a", "ts": "t", "host": "h", "account": "a", "method": "PUT", "path": "/v1/x",'
+    ' "undoes": ["x"]}',
+    '{"outcome_of": "nothing"}', '{"outcome_of": ["x"]}',
+])
+async def test_a_strange_line_does_not_break_the_log(start, line):
+    start({"/v1/vendors/5": VENDOR})
+    change = (await edit())["change"]["id"]
+    with runtime.get_runtime().config.change_log.open("a") as fh:
+        fh.write(line + "\n")
+    listed = server.list_changes()
+    assert [c["id"] for c in listed["changes"]] == [change]
+    assert listed["unreadable_lines"] == 1
+    assert (await server.undo_change(change, confirm=True))["ok"] is True
+
+
+async def test_another_accounts_change_is_marked_so(start, monkeypatch):
+    start({"/v1/vendors/5": VENDOR})
+    await edit()
+    monkeypatch.setenv("BUILDIUM_CLIENT_ID", "another-account")
+    runtime.reset()
+    row = server.list_changes()["changes"][0]
+    assert "different Buildium client ID" in row["undo"]
+
+
+async def test_a_refusal_that_could_not_be_recorded_says_so(start, monkeypatch):
+    fake = start({"/v1/vendors/5": VENDOR})
+    fake.on["PUT", "/v1/vendors/5"] = httpx.Response(422, json={"UserMessage": "no"})
+    log, lines = runtime.get_runtime().changes, []
+    real = log._append
+
+    def append(line):
+        lines.append(line)
+        if len(lines) > 1:
+            raise OSError(28, "No space left on device")
+        real(line)
+
+    monkeypatch.setattr(log, "_append", append)
+    result = await edit()
+    assert result["status"] == 422 and "No space left" in result["change"]["warning"]
+
+
+async def test_a_key_that_may_not_read_is_told_what_is_wrong(start):
+    fake = start({"/v1/vendors/5": VENDOR})
+    fake.on["GET", "/v1/vendors/5"] = httpx.Response(403, json={})
+    result = await edit()
+    assert result["status"] == 403 and not fake.sent("PUT")

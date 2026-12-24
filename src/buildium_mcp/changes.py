@@ -15,12 +15,14 @@ This module decides and records. server.py sends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,11 +32,20 @@ from . import paths
 from .config import Config
 from .spec import SpecIndex
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
 DONE, FAILED, UNKNOWN = "done", "failed", "unknown"
 
 
 class NotRecorded(RuntimeError):
     """The state before a write could not be kept, so the write was not sent."""
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class CannotUndo(RuntimeError):
@@ -53,9 +64,30 @@ class ChangeLog:
         self.config = config
         self.path = config.change_log
         self._scrub = scrub
-        # One write at a time. Otherwise the state read before one could be the
-        # state another is halfway through replacing.
-        self.lock = asyncio.Lock()
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def lock(self, path: str) -> asyncio.Lock:
+        """One write at a time to a record and what belongs to it. Otherwise the
+        state read before one could be the state another is halfway through
+        replacing."""
+        record = re.match(r".*?/\d+(?=/|$)", path)
+        return self._locks.setdefault(record[0] if record else path, asyncio.Lock())
+
+    @contextmanager
+    def sole_undo(self) -> Iterator[None]:
+        """One undo at a time, among all the servers sharing this log. Two that
+        each recreated a deleted record would make two of it."""
+        assert self.path is not None
+        if fcntl is None:  # Windows has no flock
+            yield
+            return
+        with paths.open_private_append(self.path.with_name(self.path.name + ".lock")) as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise CannotUndo("Another undo is running. Try again when it has "
+                                 "finished.") from exc
+            yield
 
     @property
     def off(self) -> bool:
@@ -131,17 +163,21 @@ class ChangeLog:
                 try:
                     line = json.loads(text)
                     if "outcome_of" in line:
-                        outcome = dict(line)
-                        changes[outcome.pop("outcome_of")].update(outcome)
-                    else:
+                        outcome = {k: v for k, v in line.items() if k in _OUTCOME}
+                        changes[line["outcome_of"]].update(outcome)
+                    elif _is_change(line):
                         # Until an outcome says otherwise, nobody knows.
                         changes[line["id"]] = {"result": UNKNOWN, **line}
-                except (ValueError, KeyError, TypeError, AttributeError):
+                    else:
+                        unreadable += 1
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                     unreadable += 1
         for change in changes.values():
             undoes = changes.get(change.get("undoes") or "")
-            if undoes is not None and change["result"] != FAILED:
+            if undoes is not None and change["result"] == DONE:
                 undoes["undone_by"] = change["id"]
+            elif undoes is not None and change["result"] == UNKNOWN:
+                undoes["undo_unanswered"] = change["id"]
         # An undo that was itself undone leaves the first change standing.
         for change in changes.values():
             undo = changes.get(change.get("undone_by") or "")
@@ -167,6 +203,20 @@ class ChangeLog:
                          "buildium_list_changes lists them.")
 
 
+# What an outcome line may say. The rest of a change is what was intended.
+_OUTCOME = frozenset({"result", "status", "error", "finished", "after", "after_error",
+                      "created_path", "physical_file_name"})
+
+
+def _is_change(line: Any) -> bool:
+    return (isinstance(line, dict)
+            and all(isinstance(line.get(k), str) for k in
+                    ("id", "ts", "host", "account", "method", "path"))
+            and line["path"].startswith("/")
+            and all(line.get(k) is None or isinstance(line[k], str)
+                    for k in ("undoes", "saved_file", "state_path")))
+
+
 # ---------------------------------------------------------------------------
 # Where the state a write replaces can be read
 # ---------------------------------------------------------------------------
@@ -184,6 +234,15 @@ _OPPOSITE = {"inactivationrequest": "reactivationrequest",
 
 _UPLOAD = re.compile(r"/(files|images)/uploads$")
 _STORED_FILE = re.compile(r"/(?:files|images)/\d+$")
+
+
+# What a PUT may bring into being. Anywhere else, finding nothing means the
+# record could not be read, not that there is none.
+_MADE_BY_PUT = re.compile(r"/(listing|meterreadings/summary)$")
+
+
+def may_be_absent(method: str, path: str) -> bool:
+    return method == "PUT" and _MADE_BY_PUT.search(path) is not None
 
 
 def is_upsert(path: str) -> bool:
@@ -490,7 +549,7 @@ def plan_undo(index: SpecIndex, change: dict[str, Any], now: Any = None) -> Plan
 
     if before is None:
         # The edit created it: a listing, or a set of meter readings.
-        if index.resolve_path("DELETE", path):
+        if "before" in change and may_be_absent(method, path):
             return Plan("DELETE", path, change.get("state_query") or {},
                         notes=["There was nothing here before, so undoing deletes it."])
         raise CannotUndo("What was here before is not in the change log.")
@@ -657,15 +716,65 @@ def _post_schema(index: SpecIndex, path: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def keep_file(change_dir: Path, record: Any, data: bytes) -> str:
-    """Store the bytes of a file about to be deleted. Returns where."""
+def _files_dir() -> Path:
+    folder = paths.deleted_files_dir()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        folder.chmod(0o700)  # one that was already there; the names say a lot
+    return folder
+
+
+def keep_file(record: Any, data: bytes) -> str:
+    """Store the bytes of a file about to be deleted. Returns the copy's name."""
     name = (record or {}).get("PhysicalFileName") or (record or {}).get("Title") or "file"
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(name))[-100:].lstrip(".") or "file"
-    change_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target = change_dir / f"{secrets.token_hex(6)}-{safe}"
+    target = _files_dir() / f"{secrets.token_hex(6)}-{safe}"
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
-    return str(target)
+    return target.name
+
+
+def kept_file(name: str) -> tuple[bytes, str]:
+    """A copy's bytes, and the name the file had.
+
+    Only from the folder the copies are in. The name comes from the log, and an
+    edited one must not turn an undo into an upload of some other file.
+    """
+    target = paths.deleted_files_dir() / name
+    if Path(name).name != name or target.is_symlink() or not target.is_file():
+        raise CannotUndo(f"There is no copy of the deleted file named {name!r} in "
+                         f"{paths.deleted_files_dir()}.")
+    return target.read_bytes(), name.split("-", 1)[-1]
+
+
+def drop_file(name: str) -> None:
+    """Remove the copy of a file that was not deleted after all."""
+    with contextlib.suppress(OSError):
+        (paths.deleted_files_dir() / Path(name).name).unlink()
+
+
+# ---------------------------------------------------------------------------
+# Showing it
+# ---------------------------------------------------------------------------
+
+_HIDE = re.compile(r"AccountNumberUnmasked|RoutingNumber|TaxPayerId|TaxId|SSN", re.I)
+
+
+def presentable(value: Any, name: str = "", bank: bool = False) -> Any:
+    """`value` for showing: account, routing and tax numbers but for the end.
+
+    The log has them whole, because putting one back needs all of it. `bank`
+    says that AccountNumber is a bank's, not a ledger account's.
+    """
+    if isinstance(value, dict):
+        bank = bank or "RoutingNumber" in value or "AccountNumberUnmasked" in value
+        return {k: presentable(v, str(k), bank) for k, v in value.items()}
+    if isinstance(value, list):
+        return [presentable(v, name, bank) for v in value]
+    hide = _HIDE.fullmatch(name) or (bank and name == "AccountNumber")
+    if hide and isinstance(value, (str, int)) and value and not _MASKED.search(str(value)):
+        return "*" * max(len(str(value)) - 4, 4) + str(value)[-4:]
+    return value
