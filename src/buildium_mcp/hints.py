@@ -56,7 +56,8 @@ LEASE_DATES_NOTE = (
     "leasedatefrom is the earliest START date and leasedateto the latest END date, so "
     "together they mean leases that begin and end between them. For leases ending in a "
     "period, pass only leasedateto and keep the rows whose LeaseToDate falls in it; "
-    "leases with no end date come back too."
+    "leases with no end date come back too. For leases starting in one, pass only "
+    "leasedatefrom and look at LeaseFromDate the same way."
 )
 
 

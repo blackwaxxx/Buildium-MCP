@@ -1203,6 +1203,10 @@ async def lease_roster(
             why = "It does not match the other filters."
         elif fixture_tenants:
             why = "The only tenants still on it are test records, which were left out."
+        elif any(isinstance(t, dict) and t.get("Status") != "MovedOut"
+                 for t in lease.data.get("Tenants") or []):
+            why = ("It names tenants that Buildium's tenant list did not return; "
+                   "buildium_get_lease shows them.")
         elif left or lease.data.get("Tenants"):
             why = "Everyone on it has moved out."
         else:

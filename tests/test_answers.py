@@ -335,6 +335,16 @@ async def test_a_lease_left_by_everyone_real_says_so(buildium, fixture_status, w
     assert words in result["roster_note"]
 
 
+@pytest.mark.parametrize("status", ["Current", "Future"])
+async def test_a_lease_that_names_a_tenant_is_not_said_to_be_empty(buildium, status):
+    lease = {"Id": 80, "LeaseStatus": "Active", "PropertyId": 5,
+             "Tenants": [{"Id": 1, "Status": status}, {"Id": 2, "Status": "MovedOut"}]}
+    buildium(lambda r: httpx.Response(
+        200, json=lease if r.url.path == "/v1/leases/80" else []))
+    note = (await server.lease_roster(lease_id=80))["roster_note"]
+    assert "moved out" not in note and "buildium_get_lease" in note
+
+
 async def test_a_total_the_records_contradict_is_not_reported(buildium):
     def handler(request):
         reply = collection(1500, header=False)(request)
@@ -521,7 +531,8 @@ async def test_lease_dates_are_explained_where_they_mislead(buildium):
     both = {"leasedatefrom": "2026-12-24", "leasedateto": "2027-02-22"}
     for flags in ({}, {"all_pages": True}, {"count_only": True}):
         result = await server.get_endpoint("/v1/leases", query=both, **flags)
-        assert "START" in result["query_note"] and "LeaseToDate" in result["query_note"]
+        assert "START" in result["query_note"]
+        assert {"LeaseToDate", "LeaseFromDate"} <= set(result["query_note"].split())
     result = await server.get_endpoint("/v1/leases", query={"leasedateto": "2027-02-22"})
     assert "query_note" not in result
 
