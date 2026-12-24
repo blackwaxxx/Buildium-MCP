@@ -8,6 +8,7 @@ guardrails.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -183,14 +184,18 @@ def test_ownership_does_not_leak_across_collections(tracker):
         check_write("DELETE", "/v1/vendors/5", None, tracker, confirm=True)
 
 
-def test_open_mode_lifts_fixture_rules(tracker, monkeypatch):
-    monkeypatch.setenv("BUILDIUM_WRITE_MODE", "open")
+def _in_mode(tracker, mode):
+    return FixtureTracker(dataclasses.replace(tracker.config, write_mode=mode))
+
+
+def test_open_mode_lifts_fixture_rules(tracker):
+    tracker = _in_mode(tracker, "open")
     check_write("POST", "/v1/rentals/appliances", {"Name": "Real Fridge"}, tracker)
     check_write("PUT", "/v1/rentals/appliances/999", {"Name": "Real"}, tracker)
 
 
-def test_open_mode_still_requires_delete_confirm(tracker, monkeypatch):
-    monkeypatch.setenv("BUILDIUM_WRITE_MODE", "open")
+def test_open_mode_still_requires_delete_confirm(tracker):
+    tracker = _in_mode(tracker, "open")
     with pytest.raises(GuardViolation, match="confirm"):
         check_write("DELETE", "/v1/rentals/appliances/999", None, tracker)
 
@@ -198,6 +203,8 @@ def test_open_mode_still_requires_delete_confirm(tracker, monkeypatch):
 def test_unknown_write_mode_falls_back_to_safe(tracker, monkeypatch):
     """A typo in the env var must not silently disable the guardrails."""
     monkeypatch.setenv("BUILDIUM_WRITE_MODE", "opne")
+    assert cfg.write_mode() == "fixtures"
+    tracker = _in_mode(tracker, cfg.write_mode())
     with pytest.raises(GuardViolation, match="must start with"):
         check_write("POST", "/v1/rentals/appliances", {"Name": "Fridge"}, tracker)
 
@@ -332,8 +339,10 @@ def test_name_fields_are_ranked_within_a_node():
     assert _extract_name({"Title": "t", "Name": "n"}) == "n"
 
 
-def test_empty_and_non_string_names_are_ignored():
-    assert _collect_names({"Name": "", "Title": 5, "Subject": None}) == ([], False)
+def test_only_a_null_name_is_no_name():
+    """"" and 5 cannot carry the prefix, so they are reported and refused."""
+    assert _collect_names({"Name": "", "Title": 5, "Subject": None}) == (
+        [("Name", ""), ("Title", 5)], False)
 
 
 def _buried(depth):
@@ -889,9 +898,14 @@ def _paging_client(tmp_path, total):
     return client, transport
 
 
+async def _all_pages(client, path, **options):
+    scan = await client.scan(path, **options)
+    return scan.records, not scan.complete
+
+
 async def test_auto_paginate_follows_to_completion(tmp_path):
     client, transport = _paging_client(tmp_path, 250)
-    records, truncated = await client.get_all_pages("/v1/leases", page_size=100)
+    records, truncated = await _all_pages(client, "/v1/leases", page_size=100)
     assert len(records) == 250
     assert truncated is False
     assert [r["Id"] for r in records] == list(range(250))
@@ -903,7 +917,7 @@ async def test_auto_paginate_costs_one_extra_request_on_exact_multiple(tmp_path)
     exact multiple of the page size needs one more request to confirm. Stopping
     early instead would silently under-count."""
     client, transport = _paging_client(tmp_path, 200)
-    records, truncated = await client.get_all_pages("/v1/leases", page_size=100)
+    records, truncated = await _all_pages(client, "/v1/leases", page_size=100)
     assert len(records) == 200 and truncated is False
     assert transport.requests == [(100, 0), (100, 100), (100, 200)]
     await client.aclose()
@@ -911,8 +925,8 @@ async def test_auto_paginate_costs_one_extra_request_on_exact_multiple(tmp_path)
 
 async def test_auto_paginate_reports_truncation_honestly(tmp_path):
     client, _ = _paging_client(tmp_path, 500)
-    records, truncated = await client.get_all_pages(
-        "/v1/leases", page_size=50, max_records=120
+    records, truncated = await _all_pages(
+        client, "/v1/leases", page_size=50, max_records=120
     )
     assert len(records) == 120
     assert truncated is True, "a partial answer must say so"
@@ -922,8 +936,8 @@ async def test_auto_paginate_reports_truncation_honestly(tmp_path):
 async def test_auto_paginate_does_not_claim_truncation_at_an_exact_cap(tmp_path):
     """Exactly max_records available is complete, not truncated."""
     client, _ = _paging_client(tmp_path, 100)
-    records, truncated = await client.get_all_pages(
-        "/v1/leases", page_size=50, max_records=100
+    records, truncated = await _all_pages(
+        client, "/v1/leases", page_size=50, max_records=100
     )
     assert len(records) == 100 and truncated is False
     await client.aclose()
@@ -931,7 +945,7 @@ async def test_auto_paginate_does_not_claim_truncation_at_an_exact_cap(tmp_path)
 
 async def test_auto_paginate_handles_an_empty_collection(tmp_path):
     client, _ = _paging_client(tmp_path, 0)
-    records, truncated = await client.get_all_pages("/v1/leases")
+    records, truncated = await _all_pages(client, "/v1/leases")
     assert records == [] and truncated is False
     await client.aclose()
 
@@ -962,8 +976,8 @@ def test_bills_hint_names_the_parameters_the_api_actually_wants():
 
 
 def test_date_range_cap_is_explained_wherever_it_fires():
-    """The cap applies to nine endpoints, so the hint keys off the message
-    rather than the path."""
+    """Many endpoints have a cap and not all the same one, so the hint keys off
+    the message rather than the path."""
     message = _translate(
         422,
         {"UserMessage": "failed",
@@ -972,7 +986,7 @@ def test_date_range_cap_is_explained_wherever_it_fires():
         path="/v1/bankaccounts/1/transactions",
     )
     assert "365 days" in message
-    assert "year or less" in message
+    assert "one call per window" in message
 
 
 def test_unrelated_422_gets_no_spurious_hint():
@@ -2077,13 +2091,15 @@ async def test_roster_for_a_missing_lease_is_an_error(roster_runtime):
     assert result["ok"] is False and result["status"] == 404
 
 
-async def test_roster_passes_lease_status_through(roster_runtime):
+async def test_roster_filters_by_property_but_not_by_term_status(roster_runtime):
+    """leasetermstatuses drops tenants whose fixed term has ended even while
+    their lease is active, so the status is applied locally instead."""
     from buildium_mcp import server as server_mod
 
     transport = roster_runtime(10)
     await server_mod.lease_roster(lease_status="Active", property_id=7)
     page = transport.tenant_pages()[0]
-    assert page["leasetermstatuses"] == "Active" and page["propertyids"] == "7"
+    assert page["propertyids"] == "7" and "leasetermstatuses" not in page
 
 
 async def test_roster_omits_per_lease_detail_for_a_large_portfolio(roster_runtime, monkeypatch):
@@ -2130,10 +2146,10 @@ async def test_roster_limit_is_a_page_size_clamped_to_buildiums_maximum(roster_r
     assert transport.tenant_pages()[0]["limit"] == "1000"
 
 
-async def test_get_all_pages_can_compact_records_as_they_arrive(tmp_path):
+async def test_a_scan_can_compact_records_as_they_arrive(tmp_path):
     client, _ = _paging_client(tmp_path, 250)
-    records, truncated = await client.get_all_pages(
-        "/v1/leases", page_size=100, keep=lambda r: r["Id"]
+    records, truncated = await _all_pages(
+        client, "/v1/leases", page_size=100, keep=lambda r: r["Id"]
     )
     assert records == list(range(250)) and truncated is False
     await client.aclose()
@@ -2300,10 +2316,10 @@ async def test_call_endpoint_can_count_any_collection(counting_runtime):
 
     transport = counting_runtime(3001)
     result = await server_mod.call_endpoint(
-        "GET", "/v1/vendors", query={"statuses": "Active"}, count_only=True
+        "GET", "/v1/vendors", query={"status": "Active"}, count_only=True
     )
     assert result["count"] == 3001 and result["complete"] is True
-    assert transport.requests[0]["statuses"] == "Active"
+    assert transport.requests[0]["status"] == "Active"
 
 
 async def test_call_endpoint_count_only_is_get_only(counting_runtime):
@@ -2731,3 +2747,9 @@ def test_every_startup_remedy_says_to_restart(monkeypatch, setup, stage):
         assert health["remedy"].lower().count("restart") == 1, "said twice"
     finally:
         rt_mod.reset()
+
+
+def test_every_name_the_guard_accepts_marks_a_fixture_on_the_way_out():
+    from buildium_mcp import guards, shaping
+
+    assert set(guards.NAME_FIELDS) <= set(shaping.NAME_FIELDS)

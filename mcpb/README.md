@@ -9,7 +9,7 @@ It works because the bundle uses the `uv` server type: Claude Desktop keeps its
 own copy of [uv](https://docs.astral.sh/uv/), runs `uv sync` against the
 bundle's `pyproject.toml` at install time — downloading a Python if the machine
 has none — and launches the server with `uv run`. The bundle itself is just the
-package source, the dependency list, a five-line entry script and an icon.
+package source, the dependency list, a small entry script and an icon.
 
 ## Build
 
@@ -20,9 +20,10 @@ package source, the dependency list, a five-line entry script and an icon.
 ```
 
 `build.py` needs Node for `npx @anthropic-ai/mcpb pack` (the version is pinned by
-`MCPB_CLI` in `build.py`), and uv on PATH to write a lockfile (optional). `manifest.json` and the bundle's `pyproject.toml` are
-generated from the project's `pyproject.toml` and the live tool list, so they
-cannot drift from the code; `tests/test_mcpb.py` pins the parts that matter.
+`MCPB_CLI` in `build.py`), and uv on PATH to write a lockfile (optional).
+`manifest.json` and the bundle's `pyproject.toml` are generated from the
+project's `pyproject.toml` and the live tool list, so they cannot drift from the
+code; `tests/test_mcpb.py` pins the parts that matter.
 
 ## Files
 
@@ -55,6 +56,7 @@ toggle off is the sandbox — the same posture a bare `pip install` starts in.
 last toggle off, the write mode is `fixtures`, so Claude can create prefixed
 test records and work on those, but cannot edit or add to anything that already
 existed. Real work on live records takes both toggles.
+
 Reaching live writes still takes two deliberate switches. The server itself is
 unchanged: it still reads exactly one variable to choose its mode, and still
 refuses a production host that variable does not permit; the launcher only sets

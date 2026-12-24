@@ -40,7 +40,8 @@ PROBE = {"Name": "ZZ-MCPTEST-this-should-never-be-created"}
 
 async def main() -> int:
     config = cfg.load_config()
-    assert config.is_sandbox, f"refusing to demonstrate against {config.host}"
+    if not config.is_sandbox:  # not an assert, which -O removes
+        sys.exit(f"refusing to demonstrate against {config.host}, which is not the sandbox")
 
     print(f"deployment mode  {config.mode.value} (from {config.mode_source})")
     print(f"host             {config.host}")

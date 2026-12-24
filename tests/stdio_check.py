@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PY = ROOT / ".venv" / "bin" / "python"
+PY = sys.executable  # the interpreter running this; CI has no .venv
 
 # How long to wait for Buildium to finalize an uploaded file record. See the
 # comment at the poll site.
@@ -141,7 +141,13 @@ def main() -> int:
 
         print("\n== health ==")
         health = content_payload(client.call("buildium_health", {}))
-        check("sandbox environment", health.get("environment") == "sandbox", str(health.get("base_url")))
+        # Everything below creates, edits and deletes records.
+        if (health.get("environment") != "sandbox"
+                or health.get("base_url") != "https://apisandbox.buildium.com"):
+            print(f"refusing to go on: {health.get('environment')} at "
+                  f"{health.get('base_url')} is not the sandbox")
+            return 1
+        check("sandbox environment", True, str(health.get("base_url")))
         check("fixtures write mode", health.get("write_mode") == "fixtures")
         check("462 operations indexed", health.get("operations_indexed") == 462)
 
@@ -176,7 +182,7 @@ def main() -> int:
         print("\n== write guardrails (refused before any HTTP call) ==")
         unprefixed = content_payload(
             client.call("buildium_call_endpoint", {
-                "method": "POST", "path": "/v1/rentals/appliances",
+                "method": "POST", "path": "/v1/inventoryasset",
                 "body": {"Name": "Regular Fridge", "PropertyId": 1},
             })
         )
@@ -185,7 +191,7 @@ def main() -> int:
             unprefixed.get("ok") is False and "fixtures" in str(unprefixed.get("error", "")),
         )
         undeleted = content_payload(
-            client.call("buildium_call_endpoint", {"method": "DELETE", "path": "/v1/rentals/appliances/999999999"})
+            client.call("buildium_call_endpoint", {"method": "DELETE", "path": "/v1/inventoryasset/999999999"})
         )
         check(
             "delete without confirm refused",
@@ -194,7 +200,7 @@ def main() -> int:
         )
         unowned = content_payload(
             client.call("buildium_call_endpoint", {
-                "method": "DELETE", "path": "/v1/rentals/appliances/999999999", "confirm": True,
+                "method": "DELETE", "path": "/v1/inventoryasset/999999999", "confirm": True,
             })
         )
         check(
@@ -204,7 +210,7 @@ def main() -> int:
         )
         unowned_put = content_payload(
             client.call("buildium_call_endpoint", {
-                "method": "PUT", "path": "/v1/rentals/appliances/999999999",
+                "method": "PUT", "path": "/v1/inventoryasset/999999999",
                 "body": {"Name": "ZZ-MCPTEST-hijack"},
             })
         )
@@ -223,12 +229,18 @@ def main() -> int:
         else:
             # Unique per run: Buildium rejects duplicates on re-runs.
             import time as _time
-            tag = f"ZZ-MCPTEST-appliance-{int(_time.time())}"
+            tag = f"ZZ-MCPTEST-asset-{int(_time.time())}"
+            asset_categories = content_payload(client.call(
+                "buildium_get", {"path": "/v1/assetcategories", "query": {"limit": 1}}))
+            asset = {
+                "Name": tag, "EntityType": "Rental", "EntityId": property_id,
+                "CategoryId": ((asset_categories.get("data") or [{}])[0] or {}).get("Id"),
+                "Status": "InService", "Make": "TestCo", "Model": "MCP-1",
+            }
             created = content_payload(
                 client.call("buildium_call_endpoint", {
-                    "method": "POST", "path": "/v1/rentals/appliances",
-                    "body": {"Name": tag, "PropertyId": property_id,
-                             "Make": "TestCo", "Model": "MCP-1"},
+                    "method": "POST", "path": "/v1/inventoryasset",
+                    "body": {**asset, "ItemType": "Asset"},
                 })
             )
             check("CREATE with fixture prefix", created.get("ok") is True, str(created.get("error", ""))[:140])
@@ -237,9 +249,9 @@ def main() -> int:
             if not new_id:
                 failures.append("CRUD chain aborted — create failed")
             else:
-                print(f"  created appliance id={new_id} name={tag}")
+                print(f"  created asset id={new_id} name={tag}")
                 read_back = content_payload(
-                    client.call("buildium_call_endpoint", {"method": "GET", "path": f"/v1/rentals/appliances/{new_id}"})
+                    client.call("buildium_call_endpoint", {"method": "GET", "path": f"/v1/inventoryasset/{new_id}"})
                 )
                 check(
                     "READ back created record",
@@ -248,9 +260,8 @@ def main() -> int:
                 )
                 updated = content_payload(
                     client.call("buildium_call_endpoint", {
-                        "method": "PUT", "path": f"/v1/rentals/appliances/{new_id}",
-                        "body": {"Name": tag + "-upd", "PropertyId": property_id,
-                                 "Make": "TestCo", "Model": "MCP-2"},
+                        "method": "PUT", "path": f"/v1/inventoryasset/{new_id}",
+                        "body": {**asset, "Name": tag + "-upd", "Model": "MCP-2"},
                     })
                 )
                 check("UPDATE own record", updated.get("ok") is True, str(updated.get("error", ""))[:140])
@@ -260,13 +271,13 @@ def main() -> int:
 
                 deleted = content_payload(
                     client.call("buildium_call_endpoint", {
-                        "method": "DELETE", "path": f"/v1/rentals/appliances/{new_id}", "confirm": True,
+                        "method": "DELETE", "path": f"/v1/inventoryasset/{new_id}", "confirm": True,
                     })
                 )
                 check("DELETE own record with confirm", deleted.get("ok") is True, str(deleted.get("error", ""))[:140])
 
                 gone = content_payload(
-                    client.call("buildium_call_endpoint", {"method": "GET", "path": f"/v1/rentals/appliances/{new_id}"})
+                    client.call("buildium_call_endpoint", {"method": "GET", "path": f"/v1/inventoryasset/{new_id}"})
                 )
                 check("record is gone after delete", gone.get("ok") is False and gone.get("status") == 404,
                       f"status={gone.get('status')}")
@@ -300,18 +311,21 @@ def main() -> int:
               json.dumps({k: every_page.get(k) for k in ("complete", "pages_followed")}))
         check("all_pages is refused on a write",
               content_payload(client.call("buildium_call_endpoint", {
-                  "method": "POST", "path": "/v1/rentals/appliances",
+                  "method": "POST", "path": "/v1/inventoryasset",
                   "all_pages": True, "body": {"Name": "ZZ-MCPTEST-x"},
               })).get("ok") is False,
               "a POST with all_pages should be rejected before it is sent")
 
         print("\n== describe_endpoint exposes required body fields ==")
         described = content_payload(client.call("buildium_describe_endpoint", {
-            "method": "POST", "path": "/v1/rentals/appliances"}))
+            "method": "POST", "path": "/v1/inventoryasset"}))
         body_schema = (described.get("requestBody") or {}).get("schema") or {}
         check("POST body reports its required fields",
-              body_schema.get("required") == ["Name", "PropertyId"],
+              sorted(body_schema.get("required") or []) == [
+                  "CategoryId", "EntityId", "EntityType", "ItemType", "Name", "Status"],
               f"required={body_schema.get('required')}")
+        described = content_payload(client.call("buildium_describe_endpoint", {
+            "method": "POST", "path": "/v1/rentals/appliances"}))
         check("deprecation is surfaced structurally",
               described.get("deprecated") is True
               and "2026-10-19" in str(described.get("deprecation_notice")),

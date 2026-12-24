@@ -7,9 +7,10 @@ Sandbox by default. Reaching production takes two deliberate settings, and the
 read-only modes block writes in the transport rather than by policy.
 
 **[COVERAGE.md](COVERAGE.md)** records what is actually proven against a live
-sandbox: **218 of 462 operations verified, 0 broken.** That number is
-178 GET operations + 40 writes across twelve entity families. The remaining
-GETs are marked `needs-setup` — the sandbox holds no record of the required
+sandbox, on 2026-09-16: **218 of 462 operations verified, 0 broken.** That number
+is 178 GET operations + 40 writes across twelve entity families, and includes 13
+appliance operations Buildium has since retired. The remaining
+GETs are nearly all `needs-setup` — the sandbox holds no record of the required
 type, so there was no id to call them with — and each of the 184 unattempted
 writes carries its own stated reason.
 
@@ -104,7 +105,11 @@ and the real process environment beats all of them:
    package's own location, so it works whatever working directory the MCP
    client picks
 3. your platform config directory — `buildium_health` reports which files were
-   actually read, under `env_files_loaded`
+   actually read, under `env_files_loaded`, and all of these locations, under
+   `env_files_searched`
+
+`BUILDIUM_BASE_URL`, if you set it, must be an `https://` address: every request
+carries your secret in a header.
 
 Only `BUILDIUM_*` variables are read from these files; anything else in them is
 ignored. The working directory is not searched. An MCP client starts the server
@@ -178,7 +183,9 @@ wheel and in an editable checkout. Nothing is resolved relative to a repo root.
 | Create, payload has a name | every name in it must start with `ZZ-MCPTEST-` | unrestricted |
 | Create, payload has no name | sandbox host only | unrestricted |
 | Create under an existing record | off the sandbox, only under records created this session | unrestricted |
-| Update / delete | only records created this session | unrestricted |
+| Create with a field the spec does not list | sandbox host only | unrestricted |
+| Email, announcement, or a create that would send or share one | sandbox host only | unrestricted |
+| Update / delete | only records created this session, and any name must keep the prefix | unrestricted |
 | Delete | requires `confirm=true` | requires `confirm=true` |
 | Audit | always | always |
 
@@ -270,12 +277,13 @@ pytest                                 # offline, no credentials
 .venv/bin/python tests/stdio_check.py               # live sandbox
 ```
 
-The unit suite (388 tests) covers spec indexing, path resolution, response
+The unit suite covers spec indexing, path resolution, response
 shaping, `allOf` flattening, auto-pagination, deprecation handling, error hints,
 and every guardrail branch — all four deployment modes, the download allowlist
 proved exhaustively against the spec, which `.env` files are read and what they
-may set, and the packaging and startup paths — with no network access. `tests/conftest.py` isolates it from any `.env` on the
-machine, so the offline suite cannot accidentally make a live call.
+may set, and the packaging and startup paths — with no network access.
+`tests/conftest.py` isolates it from any `.env` on the machine, so the offline
+suite cannot accidentally make a live call.
 
 Coverage walks, which do hit the sandbox:
 
@@ -314,10 +322,13 @@ existed, 1 after.
 It is built for large accounts. It reads every tenant, following pagination up
 to 100,000, and says in `complete` whether that was all of them. Given a
 `lease_id` it reads only that lease's unit, which is two requests however big
-the account is. `lease_status=Active` skips years of past tenants. Past 300
-leases it returns counts (`multi_tenant_lease_count` and friends) instead of the
-tenant-by-tenant listing, which would be too large for one tool result; filter
-by property or lease for names.
+the account is. `lease_status` and `property_id` are matched against each of a
+tenant's leases, so a former home does not appear in the answer, and `Active`
+includes tenants who stayed on after a fixed term ended. Someone who moved out
+of a lease others still hold is left out, and counted in `moved_out_excluded`.
+Past 300 leases it returns counts (`multi_tenant_lease_count` and friends)
+instead of the tenant-by-tenant listing, which would be too large for one tool
+result; filter by property or lease for names.
 
 Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) so a client can tell reads from writes without
@@ -332,6 +343,19 @@ addresses. Pass `fields` to keep only what you need:
 {"path": "/v1/rentals/owners",
  "fields": ["Id", "FirstName", "LastName", "PropertyIds"]}
 ```
+
+A dot reaches a nested field: `"AccountDetails.Rent"`. A name that no returned
+record has is listed in `fields_not_found`, so a typo does not read as missing
+data.
+
+### Filters
+
+Buildium ignores a query parameter it does not know and returns everything, and
+it knows them only in lower case. So `buildium_get` and `buildium_call_endpoint`
+check `query` against the endpoint's declared parameters and listed values. They
+correct the case of a name, and refuse one the endpoint does not have, naming
+those it does. They also refuse an empty filter, and a value of the wrong kind:
+dates are written `2026-01-31`. `buildium_describe_endpoint` lists them too.
 
 ### Files
 
@@ -365,19 +389,24 @@ exception; file metadata still reads fine over GET.
 
 ### Pagination
 
-List tools return pagination metadata alongside the rows:
+List tools, and `buildium_get` on a collection, return pagination metadata
+alongside the rows:
 
 ```json
 {"ok": true, "count": 50, "limit": 50, "offset": 0,
- "has_more": true, "next_offset": 50, "data": [...]}
+ "has_more": true, "next_offset": 50, "total_count": 240, "data": [...]}
 ```
 
-`has_more` is inferred from a full page — Buildium returns no total count — so it
-is a hint, not a guarantee.
+`total_count` is Buildium's `X-Total-Count` header: every record the query
+matches, not just this page. It is left out when `exclude_fixtures` is on,
+because it counts them. If Buildium sends no total, `has_more` is inferred from
+a full page, and is then a hint rather than a guarantee.
 
 Pass `all_pages=true` to follow pagination to the end in one call, which is what
 you want whenever you are counting or aggregating. It returns `complete` rather
-than `has_more`, caps at 1000 records, and says so explicitly if it truncated:
+than `has_more`, caps at 1000 records, and says so explicitly if it truncated.
+`complete` is also false if records were added or removed during the read;
+`truncation_note` says which. Pass `offset` to carry on from `next_offset`:
 
 ```json
 {"ok": true, "count": 55, "complete": true, "pages_followed": true, "data": [...]}
@@ -395,10 +424,14 @@ in any account:
 {"ok": true, "count": 4500, "complete": true, "pages_followed": true, "count_only": true}
 ```
 
-It is on every list tool and on `buildium_get` for any collection, and honours `exclude_fixtures`. For totals or other figures that
-need the records themselves, past 1000 of them, narrow the query with the
+It is on every list tool, where it honours `exclude_fixtures`, and on
+`buildium_get` for any collection. For totals or other figures that need the
+records themselves, past 1000 of them, narrow the query with the
 tool's filters and `fields`, or page by hand with `limit` (up to 1000) and
 `offset`. `buildium_lease_roster` is not bound by the cap either — see above.
+
+Both flags are for collections. On an endpoint that returns a single record
+they are an error, not a count of zero.
 
 ### Test fixtures
 
@@ -408,10 +441,11 @@ count over it becomes ambiguous.
 
 Rather than leave that to inference, list tools and `buildium_lease_roster`
 report `fixture_count` whenever records matching the fixture prefix are
-present, along with a note saying what it means. `buildium_lease_roster` also
-precomputes `multi_tenant_lease_count_excluding_fixtures`, and the matching
-lease ids when the roster is small enough to list. Pass
-`exclude_fixtures=true` to filter them out.
+present (`fixture_tenants` in the roster), along with a note saying what it
+means. `buildium_lease_roster` also precomputes
+`multi_tenant_lease_count_excluding_fixtures`, and the matching lease ids when
+the roster is small enough to list. Pass `exclude_fixtures=true` to filter them
+out.
 
 Nothing is dropped unless you ask, and `next_offset` keeps counting the rows
 the server returned rather than the ones left after filtering, so excluding
@@ -419,12 +453,13 @@ fixtures never causes the next page to skip records.
 
 ### Deprecated endpoints
 
-Sixteen operations — every appliance path — **start returning 410 Gone on
-2026-10-19**. `search_endpoints` and `describe_endpoint` report `deprecated:
+Sixteen operations — every appliance path — **return 410 Gone from
+2026-10-19**; use `/v1/inventoryassets` and its relatives instead.
+`search_endpoints` and `describe_endpoint` report `deprecated:
 true` with the retirement date and the replacement path, and deprecated
-endpoints rank below equivalent live ones without being hidden: at the time of
-writing the replacement API returns nothing, so the deprecated endpoints are
-still the only place the records exist.
+endpoints rank below equivalent live ones without being hidden. The notice
+changes on the retirement date: before it, the endpoint is still live and may be
+the only place the records exist; from then on, it is retired.
 
 ## Notes
 

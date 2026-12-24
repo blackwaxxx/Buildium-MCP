@@ -25,7 +25,12 @@ prefix, at any depth: a lease's `Tenants[0].FirstName` is checked the same way
 as its own `Name`. A "name" is one of five fields — `Name`, `Title`, `Subject`,
 `CategoryName`, `FirstName` — so a value in any other field (`LastName`,
 `CompanyName`, a memo) is neither checked nor enough to make a record
-identifiable.
+identifiable. Names are matched in any case.
+
+Off the sandbox, a body may hold only fields the spec gives that endpoint. This
+is what keeps the check honest: a `Name` added to a journal entry, which has
+none, would satisfy it and identify nothing. The cost is that a field Buildium
+added after this spec was published is refused in `fixtures` mode.
 
 A create with none of those fields anywhere covers most financial posts:
 charges, payments, journal entries, checks. It is allowed against the sandbox
@@ -43,7 +48,9 @@ In the sandbox it may be any record, because the data is disposable.
 carries the `UnitId` of an existing unit; an upload to `/v1/files/uploads`
 carries the `EntityId` it attaches to. Those references are everywhere in
 Buildium's write bodies (units, properties, GL accounts, vendors), and most
-point at records no test would ever create, so they are not checked. In
+point at records no test would ever create, so they are not checked. A new
+tenant can name a live lease, and a prefixed lease that names live tenants and
+a rent will have rent charged to it. In
 production, a prefixed lease can therefore be created on a real unit, and a
 prefixed file attached to a real record. Fixtures mode is a guard against
 *accidental* damage, not an authorization system. For real work in production
@@ -51,8 +58,8 @@ use `production-write` with `BUILDIUM_WRITE_MODE=open` and mean it.
 
 ## `all_pages` returns at most 1000 records, `count_only` counts to 100,000
 
-The list tools and `buildium_call_endpoint` stop following pages at 1000
-records, and report `complete: false` when more remained. The limit is about the
+The list tools, `buildium_get` and `buildium_call_endpoint` stop following pages
+at 1000 records, and report `complete: false` when more remained. The limit is about the
 size of the answer, not the API: a lease record is about 1.6 KB and a tenant
 about 2.5 KB, so a thousand full records is already far more than an MCP client
 accepts as one tool result.
@@ -65,9 +72,23 @@ manual paging with `limit` (up to 1000) and `offset`. There is no server-side
 sum or grouping.
 
 `buildium_lease_roster` is not bound by the cap either, because it returns a
-compact join rather than the records. It reads up to 100,000 tenants, reads only one unit
-when given a lease, and above 300 leases returns counts instead of the
+compact join rather than the records. It reads up to 100,000 tenants, reads only
+one unit when given a lease, and above 300 leases returns counts instead of the
 tenant-by-tenant listing.
+
+## A filter newer than the bundled spec is refused
+
+Buildium ignores query parameters it does not know, so `buildium_get` and
+`buildium_call_endpoint` refuse any the spec does not declare. One Buildium has
+added since this release is refused too, until the spec is updated: point
+`BUILDIUM_SPEC_PATH` at a newer copy.
+
+## A read is not a snapshot
+
+Buildium pages by offset. If records are added or removed while the pages are
+being read, one can be missed or repeated. Where Buildium sends a total, that is
+detected and reported as `complete: false`, except when one is added and another
+removed, which leaves the total the same.
 
 ## "Created this session" is in memory only
 
@@ -116,7 +137,8 @@ Set `BUILDIUM_RUN_LOG=off` if that is not the trade you want.
 
 ## Coverage is uneven between reads and writes
 
-218 of 462 operations are verified: 178 GETs and 40 writes. The uncovered GETs
+218 of 462 operations were verified on 2026-09-16: 178 GETs and 40 writes. 13 of
+those are appliance operations Buildium has since retired. The uncovered GETs
 are `needs-setup` — the sandbox holds no record of the required type, so there
 is no id to call them with. The 184 unattempted writes are deliberate: the
 sandbox cannot be reset, so writes prove one representative round trip per
@@ -131,8 +153,8 @@ fresher copy if you need one; the index is built generically from `paths` and
 
 Two pieces of the code are tuned to this document's conventions and may need
 attention with a much newer spec: the deprecation-notice parser expects
-Buildium's literal `410 Gone` prose, and `KNOWN_REQUIRED_HINTS` in `client.py`
-hard-codes four `/v1/...` paths.
+Buildium's literal `410 Gone` prose, and `hints.py` lists, by path, the endpoints
+that require parameters the spec does not mark required or cap a date range.
 
 ## Rate limiting is minimal
 

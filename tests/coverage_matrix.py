@@ -77,9 +77,9 @@ SPEC_UNDERSTATES: dict[str, dict[str, Any]] = {
     "/v1/inventorystorages": {"entitytype": "Rental", "entityid": "@propertyId"},
 }
 
-# Buildium caps every date-range filter at 365 days — "The time range must be
+# Buildium caps many date-range filters at 365 days — "The time range must be
 # less than or equal to 365 days" — and says so only in the 422 body, never in
-# the spec. A trailing year is the widest window that is always accepted.
+# the spec. A trailing year fits all of them except emails, capped at 90 days.
 WINDOW_END = date.today()
 WINDOW_START = WINDOW_END - timedelta(days=364)
 EARLY_DATE = WINDOW_START.isoformat()
@@ -367,7 +367,8 @@ async def attempt(
 
 async def main() -> None:
     config = load_config()
-    assert config.is_sandbox, f"refusing to run coverage against {config.host}"
+    if not config.is_sandbox:  # not an assert, which -O removes
+        sys.exit(f"refusing to run coverage against {config.host}, which is not the sandbox")
     index = load_index(config.spec_path)
     client = BuildiumClient(config)
 

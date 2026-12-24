@@ -203,12 +203,13 @@ def main() -> None:
     w("")
     w("| Finding | Where it bites |")
     w("|---|---|")
-    w("| Every date-range filter is capped at **365 days**, stated only in the "
-      "422 body | 9 endpoints, including `/v1/generalledger` and every "
-      "`/v1/bankaccounts/{id}/*` collection |")
+    w("| Some date-range filters are capped, at **365 days** or, for emails, "
+      "**90**, stated only in the 422 body; most are not | 16 endpoints, listed "
+      "in `hints.py`, including `/v1/generalledger` and the six "
+      "dated `/v1/bankaccounts/{id}/*` collections |")
     w("| Request bodies declare **no required fields at the top level** — they "
-      "are wrapped in a single-member `allOf` | all 119 POSTs; fixed by "
-      "flattening in `spec.py` |")
+      "are wrapped in a single-member `allOf` | 105 of the 106 POSTs that take a "
+      "body; fixed by flattening in `spec.py` |")
     w("| `/v1/bills` requires `frompaiddate` **and** `topaiddate`, neither "
       "marked required | `/v1/bills` |")
     w("| `/v1/inventoryassets` and `/v1/inventorystorages` require "

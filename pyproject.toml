@@ -1,6 +1,6 @@
 [project]
 name = "buildium-mcp"
-version = "0.2.1"
+version = "0.3.0"
 description = "MCP gateway for the Buildium Open API — 462 operations via a small tool surface"
 readme = "README.md"
 license = "MIT"
@@ -20,8 +20,11 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    "fastmcp>=4.0,<5.0",
-    "httpx>=0.27",
+    "fastmcp>=4.1.2,<5.0",
+    "httpx>=0.28",
+    # Not imported here: httpx trusts its certificate bundle for every request,
+    # and earlier ones include authorities with compromised keys (PYSEC-2026-4320).
+    "certifi>=2026.10.19",
     "python-dotenv>=1.0",
     "platformdirs>=4.0",
     "pydantic>=2.0",

@@ -732,7 +732,8 @@ def classify_untested(index, tested: set[str]) -> dict[str, dict[str, Any]]:
 
 async def main() -> None:
     config = load_config()
-    assert config.is_sandbox, f"refusing to write against {config.host}"
+    if not config.is_sandbox:  # not an assert, which -O removes
+        sys.exit(f"refusing to write against {config.host}, which is not the sandbox")
     assert config.writes_allowed, "deployment mode forbids writes"
     index = load_index(config.spec_path)
     client = BuildiumClient(config)
