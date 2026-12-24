@@ -139,7 +139,7 @@ class QueryParam:
         if self.values:
             return f"one of {', '.join(self.values)}"
         return {
-            "integer": "a whole number", "number": "a number", "boolean": "true or false",
+            "integer": "a whole number up to 2147483647", "number": "a number", "boolean": "true or false",
             "date": "a date like 2026-01-31",
             "date-time": "a date or time like 2026-01-31 or 2026-01-31T00:00:00Z",
         }.get(self.kind or "", "a value")
@@ -155,9 +155,16 @@ class QueryParam:
             return text.lower() if text.lower() in ("true", "false") else None
         if self.kind in ("integer", "number"):
             digits = r"-?[0-9]{1,18}" + (r"(\.[0-9]+)?" if self.kind == "number" else "")
-            return text if re.fullmatch(digits, text) else None
+            if not re.fullmatch(digits, text):
+                return None
+            # Buildium's integers are 32 bits, and it ignores a larger one:
+            # offset=5000000000 returned the first page.
+            too_big = self.kind == "integer" and abs(int(text)) >= 2**31
+            return None if too_big else text
         if self.kind in ("date", "date-time"):
-            if not re.fullmatch(r"\d{4}-\d\d-\d\d([T ][0-9:.]+(Z|[+-]\d\d:?\d\d)?)?", text):
+            # A time needs its minutes: Buildium ignores 2026-06-01T00.
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d([T ]\d\d:\d\d[0-9:.]*(Z|[+-]\d\d:?\d\d)?)?",
+                                text):
                 return None
             try:
                 datetime.fromisoformat(text)

@@ -140,6 +140,9 @@ def list_result(
     # would mislead.
     if total is not None and not exclude_fixtures:
         out["total_count"] = total
+    if total is not None and not items and end < total and limit > 0:
+        out["truncation_note"] = (f"Buildium sent an empty page but says {total} records "
+                                  "match. Try again before concluding there are none.")
     with_data(out, kept, fields)
     # Only mentioned when there is something to mention, so the common case
     # stays uncluttered.

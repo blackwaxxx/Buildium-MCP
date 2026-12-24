@@ -148,6 +148,11 @@ def test_the_total_is_omitted_when_fixtures_are_left_out():
 def test_an_empty_page_inside_a_collection_does_not_contradict_itself():
     out = list_result([], limit=50, offset=100, total=240)
     assert out["next_offset"] is None and out["has_more"] is False
+    assert "240" in out["truncation_note"]
+    out = list_result([], limit=50, offset=0, total=240, exclude_fixtures=True)
+    assert "240" in out["truncation_note"], "nothing else shows it"
+    assert "truncation_note" not in list_result([], limit=50, offset=300, total=240)
+    assert "truncation_note" not in list_result([], limit=50, offset=0, total=0)
 
 
 def test_an_empty_page_never_points_back_at_itself():
@@ -483,6 +488,7 @@ async def test_a_page_that_cannot_exist_is_refused(buildium, query):
 @pytest.mark.parametrize("name, value", [
     ("leasedateto", "soon"), ("leasedateto", "2026-02-30"), ("leasedateto", "01/31/2027"),
     ("leasedateto", 20270131), ("lastupdatedfrom", "yesterday"), ("propertyids", "Gold St"),
+    ("lastupdatedfrom", "2026-06-01T00"), ("propertyids", 2**31), ("offset", 2**31),
     ("propertyids", "1,x"), ("propertyids", ["1", "x"]), ("propertyids", 1.5),
     ("propertyids", True),
 ])
@@ -499,6 +505,10 @@ async def test_a_value_buildium_cannot_read_is_refused(buildium, name, value):
     ("/v1/leases", {"lastupdatedfrom": "2026-01-31T00:00:00Z"},
      {"lastupdatedfrom": "2026-01-31T00:00:00Z"}),
     ("/v1/leases", {"lastupdatedfrom": "2026-01-31"}, {"lastupdatedfrom": "2026-01-31"}),
+    *[("/v1/leases", {"lastupdatedfrom": t}, {"lastupdatedfrom": t}) for t in (
+        "2026-06-01T00:00Z", "2026-06-01 00:00:00", "2026-06-01T00:00:00.000Z",
+        "2026-06-01T00:00:00-09:00", "2026-06-01T00:00:00+0000")],
+    ("/v1/leases", {"propertyids": 2**31 - 1}, {"propertyids": "2147483647"}),
     ("/v1/leases", {"propertyids": "1, 2"}, {"propertyids": "1,2"}),
     ("/v1/leases", {"propertyids": 7.0}, {"propertyids": "7"}),
     ("/v1/leases", {"unitnumber": "12, rear"}, {"unitnumber": "12, rear"}),
@@ -656,7 +666,7 @@ async def test_limits_are_bounded_in_the_schema():
         limit = tool.parameters.get("properties", {}).get("limit")
         assert limit is None or limit["minimum"] == 1, tool.name
         offset = tool.parameters.get("properties", {}).get("offset")
-        assert offset is None or offset["minimum"] == 0, tool.name
+        assert offset is None or (offset["minimum"], offset["maximum"]) == (0, 2**31 - 1), tool.name
 
 
 def test_search_refuses_a_method_that_does_not_exist():

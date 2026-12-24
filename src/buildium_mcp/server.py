@@ -148,7 +148,7 @@ ExcludeFixtures = Annotated[bool, Field(
                 "either way.")]
 Limit = Annotated[int, Field(ge=1, description="Records per page, 1-1000.")]
 Offset = Annotated[int, Field(
-    ge=0,
+    ge=0, le=2**31 - 1,
     description="How many records to skip. Use next_offset from the previous page.")]
 PropertyId = Annotated[int | None, Field(description="Only this rental property.")]
 
