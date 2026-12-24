@@ -134,7 +134,8 @@ replaces a record, and what it replaced is gone. `changes.log` holds both.
 
 `tests/test_changes_spec.py` makes a plan for the reverse of every write in the spec
 and checks that Buildium's own schema would accept it. Whether the record really
-comes back is what `tests/undo_live.py` looks at, in a sandbox.
+comes back is what `tests/undo_live.py` looks at, in a sandbox. It is where
+`tests/test_undo_live_findings.py` comes from: what Buildium does and does not document.
 
 ## The enum fails closed
 

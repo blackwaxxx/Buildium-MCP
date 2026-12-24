@@ -1014,8 +1014,9 @@ async def _find_upload(rt: Runtime, folder: str, name: str) -> str:
     for row in rows if isinstance(rows, list) else []:
         if name and row.get("PhysicalFileName") == name:
             return f"{folder}/{row['Id']}"
-    raise CannotUndo("The uploaded file is not listed there. Buildium takes a moment to "
-                     "process an upload; otherwise it has been deleted already.")
+    raise CannotUndo("The uploaded file is not listed there. Buildium can take several "
+                     "minutes to list an upload, so try again later. Otherwise it has been "
+                     "deleted already.")
 
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1143,8 @@ async def upload_file(
     except (BuildiumError, NotRecorded) as exc:
         return _err(exc)
     return {"ok": True, **result, "title": metadata.get("Title"), "change": change,
+            "note": "Buildium lists a new file after anything from seconds to several minutes. "
+                    "Do not upload it again because it is not there yet.",
             **({"not_sent": not_sent} if not_sent else {})}
 
 

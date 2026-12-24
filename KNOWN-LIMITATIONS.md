@@ -134,9 +134,9 @@ present — a count is never silently wrong, but it may need the flag.
   those in Buildium itself.
 - **Anything that went out.** Emails, announcements, and the message of a task update,
   which an undo does not send again.
-- **Edits to payments, withheld deposits and journal entries.** Buildium has no request
-  to read one as it is written. The old values are in the change log, to put back by
-  hand.
+- **Edits to journal entries, and to an application's payments.** Buildium shows a journal
+  entry as a ledger transaction, which does not say which side was the debit. The old
+  values are in the change log, to put back by hand.
 - **What Buildium does not show.** A tax ID comes back masked, and an owner's date of
   birth not at all. An undo leaves these out, or as the edit set them, and says so. If
   one is required, there is no undo.
@@ -149,6 +149,20 @@ present — a count is never silently wrong, but it may need the flag.
   The preview says so, and names the values that look like somebody else's.
 - **Clearing and unclearing bank transactions.** Which of them already were so before is
   not known, so an undo changes them all.
+
+## Buildium sometimes drops an edit
+
+In a sandbox, an edit that came within a second or so of another to the same record was
+now and then answered with a 200 and not made: one in ten, in one test. The result of
+an edit has a `warning` when the record reads the same afterwards. An undo is sent up to
+twice more.
+
+## An upload takes a while to appear
+
+Buildium lists a new file after anything from two seconds to several minutes. Until
+then it cannot be found, downloaded or undone.
+
+## An undo is not a lock
 
 An undo reads the record just before writing. A change made in Buildium in the moment
 between the two is overwritten. It is in the undo's own `before`.

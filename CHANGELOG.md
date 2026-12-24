@@ -12,6 +12,16 @@
   uploaded again.
 - `tests/undo_live.py` makes every kind of change in a sandbox, undoes it, and compares.
 
+### Fixed
+- `PATCH` never worked: Buildium answered 422 "The provided JSON patch document is
+  invalid". Its documentation shows an object, and it takes a list of operations. The
+  fields to change are still given as an object, and sent as the list. This is the only
+  way to change a custom field definition or group, and partial payment settings.
+- A file for a check could not be uploaded. That one endpoint answers with a form to post
+  rather than an address.
+- An edit that Buildium accepted and did not make is pointed out, in `change.warning`.
+- A server error from an upload request no longer says the upload may have gone through.
+
 ### Changed
 - A write is not sent if the record it would change cannot be read first, or the change log
   cannot be written. An edit takes three requests rather than one, and an API key needs read
