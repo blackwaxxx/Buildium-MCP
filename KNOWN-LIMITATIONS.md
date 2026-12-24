@@ -25,7 +25,11 @@ prefix, at any depth: a lease's `Tenants[0].FirstName` is checked the same way
 as its own `Name`. A "name" is one of five fields — `Name`, `Title`, `Subject`,
 `CategoryName`, `FirstName` — so a value in any other field (`LastName`,
 `CompanyName`, a memo) is neither checked nor enough to make a record
-identifiable.
+identifiable. Names are matched in any case.
+
+A name makes a record identifiable only where the endpoint's body has that
+field in the spec. A `Name` added to a journal entry, which has none, is not
+counted, because Buildium has nowhere to keep it.
 
 A create with none of those fields anywhere covers most financial posts:
 charges, payments, journal entries, checks. It is allowed against the sandbox
@@ -131,8 +135,8 @@ fresher copy if you need one; the index is built generically from `paths` and
 
 Two pieces of the code are tuned to this document's conventions and may need
 attention with a much newer spec: the deprecation-notice parser expects
-Buildium's literal `410 Gone` prose, and `KNOWN_REQUIRED_HINTS` in `client.py`
-hard-codes four `/v1/...` paths.
+Buildium's literal `410 Gone` prose, and `hints.py` lists the
+endpoints with undeclared required parameters or a cap on date ranges, by path.
 
 ## Rate limiting is minimal
 

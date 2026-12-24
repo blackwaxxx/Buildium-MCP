@@ -2,7 +2,42 @@
 
 ## Unreleased
 
+### Security
+- An ID in a path must be plain ASCII digits. `/v1/leases/%31%32%33/renewals`
+  is lease 123 to Buildium, but the write guard saw no record there, so in
+  `fixtures` mode a create could be added to a live lease. Query strings,
+  fragments and unfilled `{placeholders}` in a path are refused too.
+- In `fixtures` mode off the sandbox, a name counts as identifying a record only
+  if the endpoint's body has that field. Adding a prefixed `Name` to a journal
+  entry, which has none, used to get it created. Names are also checked in any
+  case, since `name` may well set `Name`.
+- `BUILDIUM_BASE_URL` must be https. An `http://` address was accepted in the
+  modes that allow writes, and sent the client secret unencrypted.
+- A file download no longer follows a redirect to a plain-http address, and a
+  failed transfer never quotes the signed URL.
+- Requires certifi 2026.10.19 or later, which drops certificate authorities
+  with compromised keys, and FastMCP 4.1.2 or later.
+
 ### Fixed
+- A dropped connection during an upload or download raised an exception out of
+  the tool. It is now an error result that says what to do next. An upload the
+  storage host answered with a redirect was reported as done; it is an error.
+- `buildium_health` called a server that failed to start a writable sandbox when
+  its mode came from a `.env` file, and blamed the credentials for a bad mode
+  there. It also no longer says credentials are "ok", since nothing has tried
+  them.
+- The date-range advice said every filter is capped at 365 days. Most have no
+  cap, and emails are capped at 90. The advice now gives the cap that applied,
+  and `buildium_describe_endpoint` states it before the call, under `notes`,
+  along with parameters Buildium requires but does not declare.
+- `buildium_search_endpoints` finds "late fees", "eviction", "who owes rent",
+  "lease ledger" and the like: it folds plurals, knows common synonyms, looks at
+  the fields an endpoint returns, and weighs rare words above common ones.
+- `/v1/rentals/{propertyId}/images/order` was described as the image whose ID is
+  "order".
+- The live test scripts refuse to run against anything but the sandbox, and
+  `stdio_check.py` uses the endpoints that replaced the retired appliance ones.
+
 Read tools that returned a partial or wrong answer with nothing to say so:
 - `buildium_lease_roster` with `lease_status=Active` left out tenants who stayed
   on after their fixed term ended. Buildium's tenant filter judges the term, not

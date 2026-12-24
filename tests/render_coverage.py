@@ -203,8 +203,9 @@ def main() -> None:
     w("")
     w("| Finding | Where it bites |")
     w("|---|---|")
-    w("| Every date-range filter is capped at **365 days**, stated only in the "
-      "422 body | 9 endpoints, including `/v1/generalledger` and every "
+    w("| Some date-range filters are capped, at **365 days** or, for emails, "
+      "**90**, stated only in the 422 body; most are not | 16 endpoints, listed "
+      "in `hints.py`, including `/v1/generalledger` and every "
       "`/v1/bankaccounts/{id}/*` collection |")
     w("| Request bodies declare **no required fields at the top level** — they "
       "are wrapped in a single-member `allOf` | all 119 POSTs; fixed by "

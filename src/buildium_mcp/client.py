@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,29 +30,7 @@ from .config import (
     is_upload_request_path,
     request_permitted,
 )
-
-# Query params Buildium requires but does not declare. Every entry here was
-# found by reading a 422 body during the coverage walk — the spec marks none of
-# them required, so describe_endpoint cannot tell a caller about them.
-KNOWN_REQUIRED_HINTS: dict[str, str] = {
-    "/v1/bills": "requires BOTH 'frompaiddate' and 'topaiddate' — the default "
-                 "PaidStatus filter returns paid bills, and those need a paid-date "
-                 "window. Neither is marked required in the spec",
-    "/v1/inventoryassets": "requires 'entitytype' (Rental or Association) and "
-                           "'entityid'; neither is marked required in the spec",
-    "/v1/inventorystorages": "requires 'entitytype' (Rental or Association) and "
-                             "'entityid'; neither is marked required in the spec",
-    "/v1/leases/renewals": "requires 'esignaturestatuses' with at least one value",
-}
-
-# Buildium rejects any date-range filter spanning more than a year, and says so
-# only in the 422 body. Callers reach for a wide window precisely when they want
-# everything, so this is a common first failure.
-DATE_RANGE_CAP_HINT = (
-    "Buildium caps every date-range filter at 365 days. Narrow the window to a "
-    "year or less and page through longer periods a year at a time."
-)
-
+from .hints import KNOWN_REQUIRED_HINTS, date_range_advice
 
 class ReadOnlyViolation(RuntimeError):
     """A mutating request was stopped before a socket was opened.
@@ -417,6 +396,41 @@ class BuildiumClient:
         if not parsed.netloc:
             raise BuildiumError(f"Buildium returned an unusable {purpose} URL.")
 
+    async def _transfer(
+        self, method: str, url: str, purpose: str, request_path: str, **kwargs: Any,
+    ) -> httpx.Response:
+        """Exchange bytes with the storage host behind a signed URL.
+
+        The URL is itself a credential for the file, so neither it nor an
+        exception's text, which can quote it, reaches the log or the caller.
+        """
+        self._check_signed_url(url, purpose)
+
+        async def https_only(request: httpx.Request) -> None:
+            # Runs for every redirect hop too.
+            self._check_signed_url(str(request.url), purpose)
+
+        audit = {"method": method, "path": f"<signed {purpose} url for {request_path}>"}
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0), event_hooks={"request": [https_only]}
+            ) as transfer:
+                resp = await transfer.request(method, url, **kwargs)
+        except (httpx.RequestError, httpx.InvalidURL) as exc:
+            self._audit({**audit, "error": type(exc).__name__})
+            retry = (
+                "The file may not have arrived. Look for it in GET /v1/files "
+                "before sending it again."
+                if purpose == "upload" else "Nothing was saved. Try again."
+            )
+            raise BuildiumError(
+                f"The {purpose} failed on the way to the storage host "
+                f"({type(exc).__name__}). {retry}"
+            ) from exc
+        self._audit({**audit, "status": resp.status_code,
+                     "bytes": len(kwargs.get("content", resp.content))})
+        return resp
+
     async def upload_file(
         self,
         request_path: str,
@@ -437,21 +451,11 @@ class BuildiumClient:
                 status=ticket.status,
                 payload=data,
             )
-        self._check_signed_url(upload_url, "upload")
-
         signed_headers = {k: str(v) for k, v in (data.get("Headers") or {}).items()}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as transfer:
-            resp = await transfer.put(
-                upload_url, content=file_bytes, headers=signed_headers
-            )
-
-        self._audit({
-            "method": "PUT",
-            "path": f"<signed upload url for {request_path}>",
-            "status": resp.status_code,
-            "bytes": len(file_bytes),
-        })
-        if resp.status_code >= 400:
+        resp = await self._transfer("PUT", upload_url, "upload", request_path,
+                                    content=file_bytes, headers=signed_headers)
+        # 3xx too: a PUT is not redirected, so the bytes landed nowhere.
+        if resp.status_code >= 300:
             raise BuildiumError(
                 f"Buildium accepted the upload request but the storage host "
                 f"rejected the bytes with HTTP {resp.status_code}. "
@@ -480,18 +484,9 @@ class BuildiumClient:
                 status=ticket.status,
                 payload=data,
             )
-        self._check_signed_url(url, "download")
-
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as transfer:
-            resp = await transfer.get(url, follow_redirects=True)
-
-        self._audit({
-            "method": "GET",
-            "path": f"<signed download url for {request_path}>",
-            "status": resp.status_code,
-            "bytes": len(resp.content),
-        })
-        if resp.status_code >= 400:
+        resp = await self._transfer("GET", url, "download", request_path,
+                                    follow_redirects=True)
+        if resp.status_code >= 300:
             raise BuildiumError(
                 f"The download URL Buildium issued returned HTTP "
                 f"{resp.status_code}. These URLs expire after five minutes; "
@@ -549,8 +544,9 @@ class BuildiumClient:
         if status in (400, 422):
             hint = KNOWN_REQUIRED_HINTS.get(path, "")
             hint_text = f" Hint: this endpoint {hint}." if hint else ""
-            if "365 days" in detail or "time range must be" in detail:
-                hint_text += f" Hint: {DATE_RANGE_CAP_HINT}"
+            cap = re.search(r"time range must be less than or equal to (\d+) days", detail)
+            if cap:
+                hint_text += f" Hint: {date_range_advice(int(cap[1]))}"
             return BuildiumError(
                 f"{base}: request validation failed. {detail}{hint_text} "
                 "Call buildium_describe_endpoint to see required fields and types.",

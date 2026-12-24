@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -43,6 +44,7 @@ DESTRUCTIVE_METHODS = frozenset({"DELETE"})
 
 # Field names Buildium uses for the human-readable label on a record.
 NAME_FIELDS = ("Name", "Title", "Subject", "CategoryName", "FirstName")
+_NAME_RANK = {name.lower(): rank for rank, name in enumerate(NAME_FIELDS)}
 
 
 class GuardViolation(RuntimeError):
@@ -134,14 +136,19 @@ def _collect_names(payload: Any) -> tuple[list[tuple[str, str]], bool]:
             break
 
         if isinstance(node, dict):
-            for key in NAME_FIELDS:
-                value = node.get(key)
+            # In any case: JSON binding commonly ignores it, so "name" may set
+            # Name, and win over a prefixed "Name" given before it.
+            labels = sorted(
+                ((_NAME_RANK[str(key).lower()], key) for key in node
+                 if str(key).lower() in _NAME_RANK), key=lambda pair: pair[0])
+            for _rank, key in labels:
+                value = node[key]
                 if isinstance(value, str) and value:
                     found.append((f"{prefix}{key}", value))
             children = [
                 (f"{prefix}{key}.", value)
                 for key, value in node.items()
-                if key not in NAME_FIELDS and isinstance(value, (dict, list))
+                if isinstance(value, (dict, list))
             ]
         elif isinstance(node, list):
             # prefix ends in '.', so trimming it turns 'Tenants.' into
@@ -205,8 +212,15 @@ def check_write(
     tracker: FixtureTracker,
     *,
     confirm: bool = False,
+    declared_names: frozenset[str] | None = None,
 ) -> None:
-    """Raise GuardViolation if this write is not permitted. Returns None if OK."""
+    """Raise GuardViolation if this write is not permitted. Returns None if OK.
+
+    `declared_names` is SpecIndex.name_fields for the endpoint: the name fields
+    its body really has. Buildium has nowhere to keep any other, so a prefix in
+    one does not make the record identifiable. None means the caller does not
+    know, and every name found counts.
+    """
     method = method.upper()
     if method not in WRITE_METHODS:
         return
@@ -284,6 +298,10 @@ def check_write(
                     "stays identifiable and removable. Either prefix it, or "
                     f"{_OPEN_HINT} to create real records."
                 )
+
+        if declared_names is not None:
+            names = [(where, name) for where, name in names
+                     if re.sub(r"\[\d+\]", "[]", where).lower() in declared_names]
 
         # Either nothing on this payload can carry the prefix, or the payload
         # was too big to finish reading and an unprefixed name could be hiding

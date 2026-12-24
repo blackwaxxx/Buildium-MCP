@@ -35,6 +35,7 @@ from .config import (
     ConfigError,
     DeploymentMode,
     load_config,
+    load_env_files,
     parse_deployment_mode,
 )
 from .guards import FixtureTracker, write_mode
@@ -172,7 +173,7 @@ def get_runtime() -> Runtime:
 
 def _stage_for(message: str) -> str:
     """Name the thing that is actually wrong, not the stage that noticed."""
-    if "host" in message or "not a valid URL" in message:
+    if "host" in message or "BUILDIUM_BASE_URL" in message:
         return "base_url"
     return "credentials"
 
@@ -192,7 +193,7 @@ def _remedy_for(message: str) -> str:
             "BUILDIUM_DEPLOYMENT_MODE to production-readonly, "
             "production-readonly-files, or production-write."
         )
-    if "unrecognized host" in message:
+    if "unrecognized host" in message or "BUILDIUM_BASE_URL" in message:
         return "BUILDIUM_BASE_URL must be https://apisandbox.buildium.com or https://api.buildium.com."
     return "See the README for configuration."
 
@@ -257,6 +258,14 @@ def startup_status() -> StartupStatus:
 
     checks: dict[str, str] = {}
 
+    # First, because a .env may set the mode. Read afterwards, a server that
+    # was configured read-only and then failed to start called itself a
+    # writable sandbox. A file that cannot be read is reported by get_runtime.
+    try:
+        env_files = tuple(load_env_files())
+    except Exception:
+        env_files = ()
+
     try:
         mode, mode_source = parse_deployment_mode(os.getenv(MODE_ENV_VAR))
         checks["mode"] = "ok"
@@ -268,7 +277,7 @@ def startup_status() -> StartupStatus:
                                  + ", ".join(m.value for m in DeploymentMode) + "."),
             checks={"mode": str(exc)}, base_url=None,
             spec_path=str(paths.resolve_spec_path()), operations=None,
-            run_log=None, log_dir_error=None, env_files_loaded=(),
+            run_log=None, log_dir_error=None, env_files_loaded=env_files,
             write_mode=write_mode(), writes_allowed=False,
             download_requests_allowed=False,
         )
@@ -293,13 +302,14 @@ def startup_status() -> StartupStatus:
             error=str(exc), remedy=exc.remedy, checks=checks,
             base_url=os.getenv("BUILDIUM_BASE_URL"), spec_path=str(spec_path),
             operations=operations, run_log=str(run_log) if run_log else None,
-            log_dir_error=log_dir_error, env_files_loaded=(),
+            log_dir_error=log_dir_error, env_files_loaded=env_files,
             write_mode=write_mode(), writes_allowed=mode.writes_allowed,
             download_requests_allowed=mode.download_requests_allowed,
         )
 
     config = runtime.config
-    checks["credentials"] = "ok"
+    # Present, not proven: this function makes no request.
+    checks["credentials"] = "set (not verified: Buildium checks them on the first request)"
     return StartupStatus(
         mode=config.mode, mode_source=config.mode_source, ok=True, stage=None,
         error=None, remedy=None, checks=checks, base_url=config.base_url,

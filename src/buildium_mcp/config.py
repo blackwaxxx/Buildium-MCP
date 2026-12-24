@@ -366,12 +366,21 @@ def _fixture_prefix() -> str:
     return raw if raw.strip() else DEFAULT_FIXTURE_PREFIX
 
 
-def load_config() -> Config:
-    env_files_loaded: list[str] = []
+def load_env_files() -> list[str]:
+    """Import every .env this server reads, and say which there were.
+
+    Safe to repeat: a variable already set is never overwritten.
+    """
+    loaded: list[str] = []
     for candidate in paths.env_file_candidates():
         if candidate.is_file():
             import_env_file(candidate, os.environ)
-            env_files_loaded.append(str(candidate))
+            loaded.append(str(candidate))
+    return loaded
+
+
+def load_config() -> Config:
+    env_files_loaded = load_env_files()
 
     mode, mode_source = parse_deployment_mode(os.getenv(MODE_ENV_VAR))
 
@@ -382,7 +391,15 @@ def load_config() -> Config:
 
     host = urlparse(base_url).netloc.lower()
     if not host:
-        raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {base_url!r}")
+        raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {base_url!r}. "
+                          "It must start with https://.")
+    # Every request carries the client secret in a header. The read-only modes
+    # also check this in the transport; the others have no such guard.
+    if urlparse(base_url).scheme != "https":
+        raise ConfigError(
+            f"BUILDIUM_BASE_URL must start with https://, not {base_url!r}: "
+            "anything else would send the client secret unencrypted."
+        )
 
     _check_host(host, mode)
 

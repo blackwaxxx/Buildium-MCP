@@ -30,6 +30,9 @@ one. Expect an acknowledgement within a few days.
 - `buildium_get` sending anything but a `GET`.
 - Any way to reach a production host without both `BUILDIUM_DEPLOYMENT_MODE`
   and a production `BUILDIUM_BASE_URL`.
+- Credentials sent over anything but https.
+- A path whose ID is written so that the write guard reads it differently from
+  Buildium (percent-encoded, padded, or in non-ASCII digits).
 - Credentials appearing in `run.log`, in tool output, in the startup banner, or
   in any request to a non-Buildium host.
 - A `fixtures`-mode update or delete of a record the process did not create,

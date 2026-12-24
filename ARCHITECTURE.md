@@ -39,7 +39,8 @@ runtime.py   staged, deferred startup; the only place tools get their state
 config.py    modes, host allowlist, the download allowlist, the one decision fn
 client.py    HTTP, auth, retries, pagination, the transport guard
 guards.py    write-mode enforcement and the fixture tracker
-spec.py      OpenAPI indexing, search, $ref resolution
+spec.py      OpenAPI indexing, search, path matching, $ref resolution
+hints.py     limits Buildium enforces but its spec omits
 shaping.py   pure response projection and fixture partitioning
 paths.py     where .env, the spec, the logs and downloads live
 banner.py    the startup banner (pure render + an emit)

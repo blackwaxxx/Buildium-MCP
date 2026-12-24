@@ -26,7 +26,7 @@ from . import paths
 from .banner import configure_logging, emit_banner
 from .client import BuildiumError
 from .config import is_download_request_path, is_upload_request_path
-from .guards import GuardViolation, check_write, write_mode
+from .guards import GuardViolation, check_write
 from .runtime import (
     Runtime,
     StartupError,
@@ -100,7 +100,9 @@ WRITE_CAPABLE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint
 ApiPath = Annotated[str, Field(
     description='Buildium API path, e.g. "/v1/vendors" or "/v1/leases/12345".')]
 Query = Annotated[dict[str, Any] | None, Field(
-    description='Query-string parameters, e.g. {"statuses": "Active"}.')]
+    description='Query-string parameters, e.g. {"statuses": "Active"}. Some endpoints '
+                "cap a date range at 365 or 90 days; buildium_describe_endpoint says "
+                "which.")]
 Fields = Annotated[list[str] | None, Field(
     description='Keep only these fields in each record, e.g. ["Id", "Name"]; a dot '
                 'reaches a nested one, e.g. "AccountDetails.Rent". Names no record has '
@@ -318,18 +320,21 @@ async def _call(
     """What buildium_get and buildium_call_endpoint share: spec lookup, the
     write guard, pagination, and fixture tracking."""
     resolved = rt.index.resolve_path(method, path)
-    if resolved is None:
+    if resolved is None or "{" in resolved[1]:
         return {
             "ok": False,
-            "error": f"{method.upper()} {path} is not in the Buildium spec.",
+            "error": f"{method.upper()} {path} is not in the Buildium spec. An ID in "
+                     "a path must be a plain number, and query parameters go in "
+                     "`query`, not in the path.",
             "did_you_mean": [e.brief() for e in rt.index.search(path, limit=5)],
         }
-    _ep, request_path = resolved
+    endpoint, request_path = resolved
 
     # Guards and tracking operate on the concrete path — the templated spec path
     # has no record ID in it, so ownership could never be established from it.
     try:
-        check_write(method, request_path, body, rt.tracker, confirm=confirm)
+        check_write(method, request_path, body, rt.tracker, confirm=confirm,
+                    declared_names=rt.index.name_fields(endpoint))
     except GuardViolation as exc:
         return _err(exc)
 

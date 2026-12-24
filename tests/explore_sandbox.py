@@ -34,6 +34,10 @@ COLLECTIONS = [
 
 async def main() -> None:
     config = load_config()
+    # Not an assert, which -O removes: a checkout's .env can point at
+    # production, and this writes what it reads to a file.
+    if not config.is_sandbox:
+        sys.exit(f"refusing to run: this reads a sandbox, and {config.host} is not one")
     client = BuildiumClient(config)
     out: dict[str, list] = {}
     try:

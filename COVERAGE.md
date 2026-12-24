@@ -96,7 +96,7 @@ Each of these cost a failed call to discover and is now encoded in the walkers, 
 
 | Finding | Where it bites |
 |---|---|
-| Every date-range filter is capped at **365 days**, stated only in the 422 body | 9 endpoints, including `/v1/generalledger` and every `/v1/bankaccounts/{id}/*` collection |
+| Some date-range filters are capped, at **365 days** or, for emails, **90**, stated only in the 422 body; most are not | 16 endpoints, listed in `hints.py`, including `/v1/generalledger` and every `/v1/bankaccounts/{id}/*` collection |
 | Request bodies declare **no required fields at the top level** — they are wrapped in a single-member `allOf` | all 119 POSTs; fixed by flattening in `spec.py` |
 | `/v1/bills` requires `frompaiddate` **and** `topaiddate`, neither marked required | `/v1/bills` |
 | `/v1/inventoryassets` and `/v1/inventorystorages` require `entitytype` + `entityid`, neither marked required | 2 endpoints |

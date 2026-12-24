@@ -106,6 +106,9 @@ and the real process environment beats all of them:
 3. your platform config directory — `buildium_health` reports which files were
    actually read, under `env_files_loaded`
 
+`BUILDIUM_BASE_URL`, if you set it, must be an `https://` address: every request
+carries your secret in a header.
+
 Only `BUILDIUM_*` variables are read from these files; anything else in them is
 ignored. The working directory is not searched. An MCP client starts the server
 wherever it likes, often inside a project whose `.env` has nothing to do with
@@ -433,7 +436,8 @@ fixtures never causes the next page to skip records.
 ### Deprecated endpoints
 
 Sixteen operations — every appliance path — **return 410 Gone from
-2026-10-19**; use `/v1/inventoryassets` and its relatives instead. `search_endpoints` and `describe_endpoint` report `deprecated:
+2026-10-19**; use `/v1/inventoryassets` and its relatives instead.
+`search_endpoints` and `describe_endpoint` report `deprecated:
 true` with the retirement date and the replacement path, and deprecated
 endpoints rank below equivalent live ones without being hidden. The notice
 changes on the retirement date: before it, the endpoint is still live and may be

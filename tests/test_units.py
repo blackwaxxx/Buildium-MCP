@@ -962,8 +962,8 @@ def test_bills_hint_names_the_parameters_the_api_actually_wants():
 
 
 def test_date_range_cap_is_explained_wherever_it_fires():
-    """The cap applies to nine endpoints, so the hint keys off the message
-    rather than the path."""
+    """Many endpoints have a cap and not all the same one, so the hint keys off
+    the message rather than the path."""
     message = _translate(
         422,
         {"UserMessage": "failed",
@@ -972,7 +972,7 @@ def test_date_range_cap_is_explained_wherever_it_fires():
         path="/v1/bankaccounts/1/transactions",
     )
     assert "365 days" in message
-    assert "year or less" in message
+    assert "one call per window" in message
 
 
 def test_unrelated_422_gets_no_spurious_hint():
