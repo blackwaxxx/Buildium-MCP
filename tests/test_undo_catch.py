@@ -39,7 +39,6 @@ def test_g_fields_that_cannot_be_restored_are_known():
         ],
         "PUT /v1/rentals/owners/{rentalOwnerId}": ["DateOfBirth"],
         "PUT /v1/associations/tenants/{tenantId}": ["DateOfBirth"],
-        "PUT /v1/leases/{leaseId}/rent/{rentId}": ["RentCycle", "Charges[0].NextDueDate"],
         "PUT /v1/leases/{leaseId}/charges/{chargeId}": ["Lines[0].ReferenceNumber"],
         "PUT /v1/glaccounts/{glAccountId}": ["IsCashAsset"],
         "PUT /v1/creditcardaccounts/{creditCardAccountId}": ["PaymentDueDay"],
@@ -60,7 +59,7 @@ def test_g_every_not_available_reason_is_known():
             n += 1
         except changes.CannotUndo:
             pass
-    assert n == 100
+    assert n == 99
 
 
 async def test_g_meter_readings_are_read_and_deleted_with_their_query(start):

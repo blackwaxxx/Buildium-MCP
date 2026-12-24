@@ -21,8 +21,8 @@ import json
 import os
 import re
 import secrets
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,8 +73,8 @@ class ChangeLog:
         record = re.match(r".*?/\d+(?=/|$)", path)
         return self._locks.setdefault(record[0] if record else path, asyncio.Lock())
 
-    @contextmanager
-    def sole_undo(self) -> Iterator[None]:
+    @asynccontextmanager
+    async def sole_undo(self, wait: float = 20.0) -> AsyncIterator[None]:
         """One undo at a time, among all the servers sharing this log. Two that
         each recreated a deleted record would make two of it."""
         assert self.path is not None
@@ -82,11 +82,16 @@ class ChangeLog:
             yield
             return
         with paths.open_private_append(self.path.with_name(self.path.name + ".lock")) as fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise CannotUndo("Another undo is running. Try again when it has "
-                                 "finished.") from exc
+            deadline = asyncio.get_running_loop().time() + wait
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise CannotUndo("Another undo is running. Try again when it has "
+                                         "finished.") from exc
+                await asyncio.sleep(0.05)
             yield
 
     @property
@@ -182,6 +187,10 @@ class ChangeLog:
         for change in changes.values():
             undo = changes.get(change.get("undone_by") or "")
             if undo is not None and self._stands_reversed(undo, changes):
+                if change["method"] == "DELETE":
+                    # Gone again, but it is that change that says so. Undoing both
+                    # would bring back two.
+                    change["gone_again_by"] = undo["undone_by"]
                 del change["undone_by"]
         return list(changes.values()), unreadable
 
@@ -491,11 +500,12 @@ def _phones(rows: list[Any], where: str, missing: list[str]) -> dict[str, Any]:
 _EMPTY = (None, "", [], {})
 
 
-def _settle(wanted: Any, now: Any) -> Any:
+def _settle(wanted: Any, now: Any, missing: list[str] | None = None, where: str = "") -> Any:
     """`wanted`, saying null only where there is something to clear.
 
     A null for a field that is already empty changes nothing, and Buildium
-    rejects it for some.
+    rejects it for some. One whose old value is not known, being in `missing`,
+    is left out, because null would wipe it.
     """
     if not isinstance(wanted, dict):
         return wanted
@@ -505,10 +515,11 @@ def _settle(wanted: Any, now: Any) -> Any:
         current = now.get(name)
         if value is None and current in _EMPTY:
             continue
-        out[name] = _settle(value, current)
+        out[name] = _settle(value, current, missing, f"{where}{name}.")
     # What the record did not have, and has now.
     for name, current in now.items():
-        if name not in wanted and current not in _EMPTY:
+        if (name not in wanted and current not in _EMPTY
+                and f"{where}{name}" not in (missing or ())):
             out[name] = None
     return out
 
@@ -560,9 +571,29 @@ def edited_differences(
         return differences(a, b)
     schema = index.body_schema(resolved[0])
     shown = _shown(index, change["state_path"])
-    left, right = (_without_row_ids(rebuild(index, schema, x, shown=shown, as_shown=True))
-                   if x is not None else None for x in (a, b))
-    return differences(left, right)
+    sides, uncarried = [], set()
+    for record in (a, b):
+        missing: list[str] = []
+        sides.append(_without_row_ids(rebuild(
+            index, schema, record, missing=missing, shown=shown, as_shown=True))
+            if record is not None else None)
+        uncarried |= {_top(name) for name in missing}
+    found = differences(*sides)
+    # A second office number has no place in the request. It is still there to
+    # be lost, so what the request has no place for is compared as it was read.
+    for name in sorted(uncarried):
+        raw = [_source(name, x) if isinstance(x, dict) else _MISSING for x in (a, b)]
+        if _MISSING not in raw and not any(_top(f) == name for f, _a, _b in found):
+            found += differences(*map(_without_row_ids, raw), name)
+    if change["method"] == "PATCH" and isinstance(change.get("body"), dict):
+        named = {str(k).lower() for k in change["body"]}
+        found = [d for d in found if _top(d[0]).lower() in named]
+    return found
+
+
+def _top(name: str) -> str:
+    """The first part of a field's path: 'Lines' of 'Lines[0].Memo'."""
+    return re.split(r"[.\[ ]", name)[0]
 
 
 def _own_state(index: SpecIndex, change: dict[str, Any]) -> str | None:
@@ -699,14 +730,14 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
                    if row.get("DefinitionId") not in had]
         return Plan("POST", change["path"], body=_drop_dead_ids(wanted, current))
 
-    # What the edit added in a field that is now shown masked is still cleared.
-    body = _drop_dead_ids(_settle(wanted, {k: v for k, v in current.items()
-                                           if k not in missing}), current)
+    settled = _settle(wanted, current, missing)
+    body = _drop_dead_ids(settled, current)
+    renewed = body != settled and "/customfields/definitions/" in change["path"]
     if change["method"] == "PATCH":
         # A PATCH touches only what it names, and so does its reverse.
         keys = {str(k).lower() for k in sent} if isinstance(sent, dict) else set()
         body = {k: v for k, v in body.items() if k.lower() in keys}
-        missing = [m for m in missing if re.split(r"[.\[ ]", m)[0].lower() in keys]
+        missing = [m for m in missing if _top(m).lower() in keys]
     if not body:
         raise CannotUndo("Buildium does not show the fields this changed, so what they "
                          f"were is not known: {', '.join(missing) or 'none are recorded'}.")
@@ -718,6 +749,9 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
         notes.append(f"{', '.join(posted)} was acted on when the change was made, and an "
                      "undo cannot take that back. It is not sent again.")
     missing = [name for name in missing if not _HAPPENS_ONCE.match(name)]
+    if renewed:
+        notes.append("An option the edit removed comes back as a new one. Records that were "
+                     "set to the old one do not get it back.")
     if isinstance(sent, dict) and sent.get("BackdateCharges"):
         notes.append("The charges the edit backdated stay posted.")
     kept = _keep_unreadable(body, sent, missing)
@@ -744,16 +778,38 @@ def _refuse_if_required(index: SpecIndex, schema: Any, lost: list[str]) -> None:
                          "under `before`, to put back by hand.")
 
 
-def hidden_edits(index: SpecIndex, change: dict[str, Any]) -> list[str]:
-    """What an edit set that no reading shows."""
+def hidden_fields(index: SpecIndex, change: dict[str, Any]) -> list[str]:
+    """What this change may have altered that no reading shows. A PUT alters what
+    it leaves out as well."""
     resolved = index.resolve_path(change["method"], change["path"])
     if resolved is None or change.get("before") is None:
         return []
     missing: list[str] = []
     rebuild(index, index.body_schema(resolved[0]), change["before"], missing=missing,
             shown=_shown(index, change["state_path"]))
-    return [name for name in missing
-            if _dig(change.get("body"), name) not in (_MISSING, None)]
+    if change["method"] == "PUT":
+        return missing
+    named = {str(k).lower() for k in change.get("body") or {}}
+    return [name for name in missing if _top(name).lower() in named]
+
+
+def strangers(index: SpecIndex, change: dict[str, Any], now: Any) -> list[str]:
+    """Fields that are neither as they were before the change nor as it set them."""
+    resolved = index.resolve_path(change["method"], change["path"])
+    sent = change.get("body")
+    if resolved is None or not isinstance(sent, dict):
+        return []
+    shown = _shown(index, change.get("state_path") or change["path"])
+    seen = rebuild(index, index.body_schema(resolved[0]), now, shown=shown, as_shown=True)
+    given = {str(k).lower(): v for k, v in sent.items()}
+    out = []
+    for name in dict.fromkeys(_top(f) for f, _a, _b in
+                              edited_differences(index, change, change.get("before"), now)):
+        value = seen.get(name) if isinstance(seen, dict) else None
+        if not isinstance(value, (dict, list)) and value not in _EMPTY and (
+                value != given.get(name.lower())):
+            out.append(name)
+    return out
 
 
 def _shown(index: SpecIndex, path: str) -> Any:
@@ -772,17 +828,28 @@ def _keep_unreadable(body: dict[str, Any], sent: Any, missing: list[str]) -> lis
         parts = [int(p) if p.isdigit() else p for p in re.findall(r"[^.\[\]]+", name)]
         source, target = sent, body
         for part in parts[:-1]:
-            # A row stands for the same row only if there are as many of them.
-            if isinstance(source, list) and isinstance(target, list) and (
-                    len(source) != len(target)):
-                break
-            source, target = _child(source, part), _child(target, part, make=True)
-        else:
-            value = _child(source, parts[-1])
-            if value is not None and isinstance(target, dict):
-                target[parts[-1]] = value
-                kept.append(name)
+            target = _child(target, part, make=True)
+            source = (_same_row(source, target) if isinstance(part, int)
+                      else _child(source, part))
+        value = _child(source, parts[-1])
+        if value is not None and isinstance(target, dict):
+            target[parts[-1]] = value
+            kept.append(name)
     return kept
+
+
+def _same_row(rows: Any, row: Any) -> Any:
+    """The one of the edit's rows that is about what `row` is about, if exactly
+    one is. By the account and the entity it names, never by its position."""
+    def about(x: Any) -> str:
+        named = {str(k).lower(): v for k, v in x.items()
+                 if str(k) != "Id" and (str(k).endswith("Id") or isinstance(v, dict))}
+        return json.dumps(named, sort_keys=True) if named else ""
+
+    if not isinstance(rows, list) or not isinstance(row, dict) or not about(row):
+        return None
+    same = [x for x in rows if isinstance(x, dict) and about(x) == about(row)]
+    return same[0] if len(same) == 1 else None
 
 
 def _child(node: Any, part: str | int, *, make: bool = False) -> Any:

@@ -563,15 +563,22 @@ async def _write(
         entry["undoes"] = undoes
     state = changes.state_path(rt.index, method, path)
     state_query = changes.state_query(method, path, query, body)
+    # Readings given another day.
+    after_query = changes.state_query(method, path, {}, body)
+    moved_to = after_query if after_query != state_query else {}
     if state:
         try:
             before = await _read_state(rt, state, state_query)
+            if moved_to and await _read_state(rt, state, moved_to) is not None:
+                raise BuildiumError(
+                    f"{moved_to['readingdate']} already has readings, which this would replace. "
+                    "Change that day's instead.")
             if before is None and not changes.may_be_absent(method, path):
                 raise BuildiumError(f"GET {state} found nothing.", status=404)
             if expected is not None:
                 _refuse_if_changed(changes.edited_differences(
-                    rt.index, {"method": method, "path": path, "state_path": state},
-                    expected, before))
+                    rt.index, {"method": method, "path": path, "state_path": state,
+                               "body": body}, expected, before))
             if method == "DELETE" and changes.is_stored_file(path):
                 entry["saved_file"] = await _keep_file(rt, path, before)
         except (BuildiumError, OSError) as exc:
@@ -604,16 +611,15 @@ async def _write(
     # a create this is the only place the new ID exists.
     _remember(rt, method, path, body, reply)
     outcome = _outcome(rt, method, path, body, reply)
-    after_query = changes.state_query(method, path, {}, body)
-    if after_query and after_query != state_query:  # readings moved to another day
-        outcome["after_query"] = after_query
+    if moved_to:
+        outcome["after_query"] = moved_to
     problem = log.finish(change_id, outcome)
     look = outcome.get("created_path") or (state if method != "DELETE" else None)
     if look and rt.index.resolve_path("GET", look):
         # Read back, not taken from the reply: an undo compares the record with
         # this, and the two must have been read the same way.
         try:
-            after = await _read_state(rt, look, after_query or state_query)
+            after = await _read_state(rt, look, moved_to or state_query)
             seen = {"after": after} if after is not None else {
                 "after_error": f"GET {look} found nothing right after the change."}
         except BuildiumError as exc:
@@ -697,6 +703,7 @@ def _undo_outlook(rt: Runtime, change: dict[str, Any]) -> dict[str, Any]:
     if elsewhere:
         return {"undo": f"not available: {elsewhere}"}
     try:
+        _refuse_second_recreation(change)
         plan = changes.plan_undo(rt.index, change)
     except CannotUndo as exc:
         return {"undo": f"not available: {exc}"}
@@ -806,10 +813,24 @@ async def undo_change(
             return await _undo(rt, change_id, confirm)
         path = rt.changes.get(change_id)["path"]
         async with rt.changes.lock(path):
-            with rt.changes.sole_undo():
+            async with rt.changes.sole_undo():
                 return await _undo(rt, change_id, confirm)
     except (CannotUndo, GuardViolation, NotRecorded, BuildiumError) as exc:
         return _err(exc)
+
+
+def _refuse_second_recreation(change: dict[str, Any]) -> None:
+    """A deleted record comes back under a new ID, so nothing at the old address
+    says that it has. Only the log does."""
+    if change["method"] != "DELETE" or not re.search(r"/\d+$", change["path"]):
+        return
+    if change.get("gone_again_by"):
+        raise CannotUndo("The record was brought back and then deleted again, by "
+                         f"{change['gone_again_by']}. Undo that one.")
+    if change.get("undo_unanswered"):
+        raise CannotUndo(f"An earlier undo, {change['undo_unanswered']}, never got an answer, so "
+                         "the record may be back under a new ID. Look for it in Buildium. If it "
+                         "is not there, create it again from what is under `before`.")
 
 
 def _undone(change: dict[str, Any]) -> str:
@@ -827,9 +848,7 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
     if change.get("undone_by") and (
             change["method"] == "DELETE" or not change.get("state_path")):
         raise CannotUndo(_undone(change))
-    if change["method"] == "DELETE" and change.get("undo_unanswered"):
-        raise CannotUndo(f"An earlier undo, {change['undo_unanswered']}, never got an answer, so "
-                         "the record may be back under a new ID. Look for it in Buildium first.")
+    _refuse_second_recreation(change)
 
     changes.plan_undo(rt.index, change)  # the reason it cannot be, before any request
     now, notes = await _state_to_undo(rt, change)
@@ -879,6 +898,8 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
     out.update(applied=True, change=made)
     if isinstance(reply, Response) and plan.method == "POST" and isinstance(reply.data, dict):
         out["new_id"] = reply.data.get("Id")
+    if plan.path.endswith("activationrequest") and done.get("after"):
+        out["matches_original"] = done["after"].get("IsActive") == before.get("IsActive")
     if edit:
         if "after_error" in done:
             out.setdefault("notes", []).append(
@@ -886,6 +907,8 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
             return out
         left = changes.edited_differences(rt.index, change, done.get("after"), before)
         out["matches_original"] = not left
+        if not left and plan.not_restorable:
+            out["matches_original"] = "as far as Buildium shows; see not_restored"
         if left:
             out["still_different"] = _listed(change, left, "now", "original")
     return out
@@ -915,18 +938,24 @@ async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list
         raise CannotUndo(_undone(change))  # else Buildium took the undo and ignored it
     if change.get("state_path") and not changes.edited_differences(
             rt.index, change, before, now):
-        hidden = changes.hidden_edits(rt.index, change)
+        hidden = changes.hidden_fields(rt.index, change)
         if hidden and done:
-            raise CannotUndo(f"The edit changed only {', '.join(hidden)}, which Buildium does "
-                             "not show, so what was there before is not known.")
+            raise CannotUndo("Everything Buildium shows is as it was before this change, so there "
+                             f"is nothing to put back. It does not show {', '.join(hidden)} in "
+                             "full, which the change may have altered.")
         raise CannotUndo("The record is as it was before this change, so the change never took "
                          "effect or has been reversed already.")
     if path.endswith("activationrequest"):
         return now, []  # only whether it is active is being put back
     if not done or "after" not in change:
-        return now, ["What this change left behind was not recorded, so it cannot be told "
-                     "apart from later edits. Check that nothing listed here is somebody "
-                     "else's work."]
+        notes = ["What this change left behind was not recorded, so it cannot be told "
+                 "apart from later edits. Check that nothing listed here is somebody "
+                 "else's work."]
+        theirs = changes.strangers(rt.index, change, now)
+        if theirs:
+            notes.append(f"{', '.join(theirs)}: neither what was there before nor what this "
+                         "change sent, so probably somebody else's.")
+        return now, notes
     _refuse_if_changed(changes.edited_differences(rt.index, change, after, now)
                        if change.get("state_path") else changes.differences(after, now),
                        by=_later_change(rt, change))

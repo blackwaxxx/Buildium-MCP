@@ -122,11 +122,15 @@ replaces a record, and what it replaced is gone. `changes.log` holds both.
   things differently (`CategoryId`, `Category.Id`), and it shows some values masked.
   `changes.rebuild` makes a request body from the request's own schema, and reports
   the fields it cannot fill. A masked tax ID sent back would become the tax ID.
-- **Two readings are compared only in what the request can write.** A bank balance
-  moves by itself, and the rows of a bill get new IDs each time it is saved.
+- **Two readings are compared only in what the request can write**, or would wipe. A bank
+  balance moves by itself, and the rows of a bill get new IDs each time it is saved. A
+  second office number has no place in the request, and would be lost, so it counts.
+- **A row's hidden value stays with its row.** Rows are matched by the account and entity
+  they name, never by position. Otherwise a rent charge could get parking's due date.
 - **An undo is an ordinary write.** It goes through `check_write`, is recorded, and
   can be undone. It is sent only if the record still is as the change left it, read
-  again just before sending.
+  again just before sending. If what the change left was never recorded, the preview says
+  so instead.
 
 `tests/test_changes_spec.py` makes a plan for the reverse of every write in the spec
 and checks that Buildium's own schema would accept it. Whether the record really

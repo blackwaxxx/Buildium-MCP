@@ -829,7 +829,10 @@ async def test_an_edit_made_during_an_undo_is_not_overwritten(start):
 async def test_two_servers_do_not_undo_one_change_twice(start):
     fake = start({"/v1/associations/3/boardmembers/8": {"Id": 8, "StartDate": "2026-01-01"}})
     gone = await edit("/v1/associations/3/boardmembers/8", "DELETE", {}, confirm=True)
-    with runtime.get_runtime().changes.sole_undo():  # another process, undoing
+    log = runtime.get_runtime().changes
+    wait = log.sole_undo
+    log.sole_undo = lambda: wait(0.1)
+    async with wait():  # another process, undoing
         result = await server.undo_change(gone["change"]["id"], confirm=True)
     assert result["ok"] is False and "another" in result["error"].lower()
     assert not fake.sent("POST")

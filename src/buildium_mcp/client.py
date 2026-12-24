@@ -487,7 +487,8 @@ class BuildiumClient:
             raise BuildiumError(f"Buildium returned an unusable {purpose} URL.")
 
     async def _transfer(
-        self, method: str, url: str, purpose: str, request_path: str, **kwargs: Any,
+        self, method: str, url: str, purpose: str, request_path: str, *,
+        sent: int | None = None, **kwargs: Any,
     ) -> httpx.Response:
         """Exchange bytes with the storage host behind a signed URL.
 
@@ -519,7 +520,7 @@ class BuildiumClient:
                 uncertain=True,
             ) from exc
         self._audit({**audit, "status": resp.status_code,
-                     "bytes": len(kwargs.get("content", resp.content))})
+                     "bytes": len(resp.content) if sent is None else sent})
         return resp
 
     async def upload_file(
@@ -534,17 +535,23 @@ class BuildiumClient:
         request_path = _confined(request_path, is_upload_request_path, "upload")
         ticket = await self.request("POST", request_path, body=metadata)
         data = ticket.data if isinstance(ticket.data, dict) else {}
-        upload_url = data.get("UploadUrl")
+        upload_url = data.get("UploadUrl") or data.get("BucketUrl")
         if not upload_url:
             raise BuildiumError(
                 f"POST {request_path} returned no UploadUrl, so there is nowhere "
-                f"to send the bytes. Response keys: {sorted(data)}",
-                status=ticket.status,
+                f"to send the bytes, and nothing was uploaded. Response keys: {sorted(data)}",
             )
-        signed_headers = {k: str(v) for k, v in (data.get("Headers") or {}).items()}
+        if data.get("UploadUrl"):
+            sending: dict[str, Any] = {
+                "content": file_bytes,
+                "headers": {k: str(v) for k, v in (data.get("Headers") or {}).items()}}
+        else:
+            # A check's file goes by the older S3 form, fields first, file last.
+            sending = {"data": {k: str(v) for k, v in (data.get("FormData") or {}).items()},
+                       "files": {"file": (file_name, file_bytes)}}
         try:
-            resp = await self._transfer("PUT", upload_url, "upload", request_path,
-                                        content=file_bytes, headers=signed_headers)
+            resp = await self._transfer("PUT" if data.get("UploadUrl") else "POST", upload_url,
+                                        "upload", request_path, sent=len(file_bytes), **sending)
         except BuildiumError as exc:
             # The only way to look for the file later.
             exc.physical_file_name = data.get("PhysicalFileName")

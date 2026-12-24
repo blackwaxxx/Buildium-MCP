@@ -245,8 +245,8 @@ kind of record must be able to read it too.
 | a create | deletes the record, for the few kinds Buildium can delete |
 | inactivating or reactivating | does the opposite |
 
-An undo is refused if the record has been changed since, because it would discard
-that too, or if the change was made with another client ID or on the other host.
+An undo is refused if the record has been changed since in anything the undo would
+write, because it would discard that too, or if the change was made with another client ID or on the other host.
 It obeys `BUILDIUM_WRITE_MODE` like any write, and can itself be undone.
 
 **Most creates cannot be undone.** Buildium has 119 `POST` operations and 14

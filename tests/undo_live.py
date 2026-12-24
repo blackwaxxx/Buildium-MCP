@@ -15,10 +15,11 @@ SAFETY
   - the host must be the sandbox's.
   - it changes only records it created, and builds a property, lease, association
     and bank account of its own to do that in. A sandbox cannot be reset.
-  - nothing that sends a message is called, and no switch that would is on.
+  - nothing that sends a message is called, and no switch that would is on. Tasks
+    need somebody to be assigned to, and go to the account's first active user.
 
 Groups run side by side in their own processes, four at a time. What each did is
-in sandbox-state/, along with the change log.
+in sandbox-state/, with a change log of its own.
 """
 
 from __future__ import annotations
@@ -57,6 +58,8 @@ NEVER = [
     (r"/administration/", "a setting of the whole account, not a record of ours"),
     (r"/(rentals|associations)/appliances", "retired by Buildium on 2026-10-19"),
     (r"/applications/", "needs a rental application, which only an applicant can submit"),
+    (r"/tasks/[^/]+/history/[^/]+$",
+     "posts a message to a task, which may tell the people on it"),
     (r"/contributiondata$", "needs a contribution request made in Buildium itself"),
 ]
 MESSAGES = re.compile(r"Send|Notify|ShareWith|ReplaceExisting")
@@ -66,7 +69,7 @@ class Stop(SystemExit):
     pass
 
 
-def load_keys() -> None:
+def load_keys(group: str = "shared") -> None:
     """Put the sandbox configuration, and only that, in the environment."""
     path = ROOT / ".env.sandbox"
     keys = dotenv_values(path) if path.is_file() else {}
@@ -81,12 +84,13 @@ def load_keys() -> None:
         raise Stop(f"BUILDIUM_BASE_URL in {path} is not {SANDBOX}.")
     for name in [n for n in os.environ if n.startswith("BUILDIUM_")]:
         del os.environ[name]
-    STATE.mkdir(mode=0o700, exist_ok=True)
+    own = STATE / f"log-{group}"  # undos that share a log wait for each other
+    own.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.environ.update(
         BUILDIUM_CLIENT_ID=keys["BUILDIUM_CLIENT_ID"].strip(),
         BUILDIUM_CLIENT_SECRET=keys["BUILDIUM_CLIENT_SECRET"].strip(),
         BUILDIUM_BASE_URL=SANDBOX, BUILDIUM_DEPLOYMENT_MODE="sandbox",
-        BUILDIUM_WRITE_MODE="open", BUILDIUM_STATE_DIR=str(STATE),
+        BUILDIUM_WRITE_MODE="open", BUILDIUM_STATE_DIR=str(own),
         BUILDIUM_DOWNLOAD_DIR=str(STATE / "downloads"))
     from buildium_mcp import paths
     paths.env_file_candidates = lambda: []  # not .env, which is production
@@ -138,6 +142,17 @@ class Live:
                 break
             await asyncio.sleep(2 + 3 * attempt)
         return result.get("data") if result["ok"] else None
+
+    async def is_gone(self, path: str, **query: Any) -> bool:
+        """A 404, and nothing else. An error is no proof of absence."""
+        for _ in range(4):
+            result = await self.server.get_endpoint(path, query=query or None)
+            if result["ok"]:
+                return False
+            if result.get("status") == 404:
+                return True
+            await asyncio.sleep(3)
+        return False
 
     async def write(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
         self._allowed(method, path, body)
@@ -232,7 +247,9 @@ class Live:
             result = await self._undo(op, made["change"], what)
             if result is None:
                 continue
-            left = self.changes.differences(await self.get(state), before)
+            now = await self.get(state)
+            left = ([("the record", None, "could not be read")] if now is None
+                    else self.changes.differences(now, before))
             self.note(op, "failed" if left else "passed", {
                 "edit": what, "touched": touched[:12],
                 **({"not_back": left[:6]} if left else {}),
@@ -248,7 +265,7 @@ class Live:
         address = self.rt.changes.get(made["change"]["id"]).get("created_path")
         if await self._undo(op, made["change"], "create") is None:
             return
-        gone = await self.get(address) is None
+        gone = await self.is_gone(address)
         self.note(op, "passed" if gone else "failed", {"edit": "create", "gone": gone})
 
     async def delete_and_undo(self, path: str, new_parent: str | None = None) -> None:
@@ -265,8 +282,11 @@ class Live:
         if result.get("new_id"):
             self.mine.add(str(result["new_id"]))
             address = f"{new_parent or path.rpartition('/')[0]}/{result['new_id']}"
-        left = [d for d in self.changes.differences(before, await self.get(address))
-                if not d[0].endswith("Id") or "." in d[0]]
+        back = await self.get(address)
+        # Its own ID, and those of the rows in it, are new.
+        left = [("the record", before, None)] if back is None else [
+            d for d in self.changes.differences(before, back)
+            if d[0] != "Id" and not d[0].endswith("].Id")]
         self.note(op, "failed" if left else "passed", {"edit": "delete", "not_back": left[:6]})
 
     async def notes(self, parent: str) -> None:
@@ -312,7 +332,7 @@ class Live:
             address = f"{folder}/{row['Id']}"
             if step == "undo":
                 if await self._undo(self.key("POST", up), made["change"], "upload"):
-                    gone = await self.get(address) is None
+                    gone = await self.is_gone(address)
                     self.note(self.key("POST", up), "passed" if gone else "failed",
                               {"gone": gone})
                 continue
@@ -445,7 +465,7 @@ async def rental(live: Live) -> None:
         made = await live.write("PUT", f"{unit}/listing", listing)
         if made["ok"]:
             if await live._undo(live.key("PUT", f"{unit}/listing"), made["change"], "new listing"):
-                gone = await live.get(f"{unit}/listing") is None
+                gone = await live.is_gone(f"{unit}/listing")
                 live.note(live.key("PUT", f"{unit}/listing"), "passed" if gone else "failed",
                           {"edit": "new listing", "gone": gone})
             await live.write("PUT", f"{unit}/listing", listing)
@@ -511,9 +531,13 @@ async def meters(live: Live, parent: str, unit: int) -> None:
         return
     undone = await live._undo(op, made["change"], "new readings")
     if undone:
+        # What Buildium answers for a day without readings is not known: a 404,
+        # none, or an earlier day's.
         left = await live.get(path, **query)
-        live.note(op, "failed" if (left or {}).get("Details") else "passed",
-                  {"edit": "new readings", "left": left})
+        own = [row for row in (left or {}).get("Details") or []
+               if str(row.get("ReadingDate") or TODAY)[:10] == TODAY.isoformat()]
+        gone = not own and (left is not None or await live.is_gone(path, **query))
+        live.note(op, "passed" if gone else "failed", {"edit": "new readings", "left": left})
     await live.write("PUT", path, body(10))
     before = await live.get(path, **query)
     made = await live.write("PUT", path, body(20))
@@ -856,7 +880,6 @@ async def office(live: Live) -> None:
             if steps:
                 live.mine.add(str(steps[0]["Id"]))
                 step = f"/v1/tasks/{made['record']['Id']}/history/{steps[0]['Id']}"
-                await live.edit(step, {"Message": f"{P}message"})
                 await live.files(f"{step}/files", "task.txt", b"task\n" + bytes(range(256)))
     owner = await live.create("/v1/rentals/owners", {
         "IsCompany": True, "CompanyName": f"{P}asker-{stamp}", "Address": ADDRESS,
@@ -1004,6 +1027,7 @@ def report() -> int:
         never = next((why for pattern, why in NEVER if re.search(pattern, ep.path)), None)
         state = ("not called: " + never if never and not states else
                  "FAILED" if "failed" in states else
+                 "passed in part, see below" if "passed" in states and len(states) > 1 else
                  "passed" if "passed" in states else
                  "refused by Buildium" if "refused" in states else
                  "changed, no undo" if "no-undo" in states else "NOT TESTED")
@@ -1011,13 +1035,19 @@ def report() -> int:
     print("\n" + "=" * 70)
     for state, keys in sorted(counts.items(), key=lambda kv: -len(kv[1])):
         print(f"{len(keys):4}  {state}")
-        if not state.startswith(("passed", "not called")):
+        if state != "passed" and not state.startswith("not called"):
             for key in keys:
                 print(f"        {key}")
+    for key in counts.get("passed in part, see below", []):
+        for row in rows[key]:
+            if row["state"] != "passed":
+                print(f"PART  {key}: {row['state']}: {str(row['detail'])[:300]}")
     stopped = [r for group in rows.values() for r in group if r["state"] == "stopped"]
     for row in stopped:
         print(f"STOPPED {row['group']}: {row['detail']}")
-    return int(bool(stopped) or "FAILED" in counts)
+    # Whatever neither passed nor was left out on purpose is something to look at.
+    return int(bool(stopped) or any(
+        state != "passed" and not state.startswith("not called") for state in counts))
 
 
 def main() -> int:
@@ -1026,7 +1056,7 @@ def main() -> int:
     parser.add_argument("--only", choices=GROUPS, help="one group, reusing the last setup")
     parser.add_argument("--group", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    load_keys()
+    load_keys(args.group or "shared")
     if args.group:
         return asyncio.run(run_group(args.group))
     if args.check:
