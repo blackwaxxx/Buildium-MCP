@@ -97,8 +97,8 @@ class ChangeLog:
     def ensure_usable(self) -> None:
         if self.path is None and not self.off:
             raise NotRecorded(
-                f"Not sent: the change log cannot be kept ({self.config.change_log_error}), "
-                "so this could not be undone. Set BUILDIUM_STATE_DIR to a folder this "
+                f"The change log cannot be kept ({self.config.change_log_error}), so changes "
+                "are not sent: they could not be undone. Set BUILDIUM_STATE_DIR to a folder this "
                 "server can write to, or BUILDIUM_CHANGE_LOG=off to make changes "
                 "without a record of what they replaced.")
 
@@ -225,12 +225,15 @@ def _is_change(line: Any) -> bool:
 _UPSERT = re.compile(r"/customfields/entityType/[^/]+/entityId/[^/]+/values$")
 
 # Request fields that make something happen rather than say what the record is.
-# Sent again by an undo, they would make it happen again.
+# Sent again by an undo, they would make it happen again. In the bundled spec only
+# Message is on an update; the others are here for a newer one.
 _HAPPENS_ONCE = re.compile(r"Message$|Send|Notify")
 
 # Requests that switch a record's state, and the request that switches it back.
 _OPPOSITE = {"inactivationrequest": "reactivationrequest",
              "reactivationrequest": "inactivationrequest"}
+_CLEARING = {"cleartransactionsrequest": "uncleartransactionsrequest",
+             "uncleartransactionsrequest": "cleartransactionsrequest"}
 
 _UPLOAD = re.compile(r"/(files|images)/uploads$")
 _STORED_FILE = re.compile(r"/(?:files|images)/\d+$")
@@ -346,13 +349,19 @@ def _is_masked(name: str, value: Any) -> bool:
             and _MASKED.search(value) is not None)
 
 
-def _unusable(index: SpecIndex, schema: Any, value: Any) -> bool:
-    """Whether a value that was read is not one this request takes: a status only
-    Buildium sets, or text this server took a credential out of."""
+def _accepted(index: SpecIndex, schema: Any, value: Any) -> Any:
+    """A value that was read, as this request spells it. _MISSING if it does not
+    take it: a status only Buildium sets, or text this server took a credential
+    out of."""
     if not isinstance(value, str):
-        return False
+        return value
+    if "<redacted>" in value:
+        return _MISSING
     allowed = index.values(schema)
-    return "<redacted>" in value or bool(allowed and value not in allowed)
+    if not allowed or value in allowed:
+        return value
+    folded = {re.sub(r"\W", "", str(v)).lower(): v for v in allowed}
+    return folded.get(re.sub(r"\W", "", value).lower(), _MISSING)
 
 
 def _dig(record: Any, dotted: str) -> Any:
@@ -442,8 +451,9 @@ def rebuild(index: SpecIndex, schema: Any, record: Any, where: str = "",
         value = _source(name, record)
         if value is _MISSING and _source(name, outline) is not _MISSING:
             value = None
-        if value is not _MISSING and (as_shown or not (
-                _is_masked(name, value) or _unusable(index, child, value))):
+        if value is not _MISSING and not as_shown:
+            value = _MISSING if _is_masked(name, value) else _accepted(index, child, value)
+        if value is not _MISSING:
             value = rebuild(index, child, value, path, missing, shown_properties.get(name),
                             as_shown=as_shown)
             if value is not _MISSING:
@@ -566,6 +576,14 @@ def _own_state(index: SpecIndex, change: dict[str, Any]) -> str | None:
 _VOLATILE = re.compile(r"^(LastUpdated\w*|LastModified\w*|Href|\w*Url|Balance)$")
 
 
+def local_day(timestamp: str) -> str:
+    """The date here, of a time in the log."""
+    try:
+        return datetime.fromisoformat(timestamp).astimezone().date().isoformat()
+    except ValueError:
+        return timestamp[:10]
+
+
 def differences(a: Any, b: Any, where: str = "") -> list[tuple[str, Any, Any]]:
     """(field, value in a, value in b) wherever the two disagree."""
     if isinstance(a, dict) and isinstance(b, dict):
@@ -619,12 +637,21 @@ def plan_undo(index: SpecIndex, change: dict[str, Any], now: Any = None) -> Plan
     method, path = change["method"], change["path"]
     before = change.get("before")
     if change["result"] == FAILED:
-        raise CannotUndo("Buildium refused this change, so there is nothing to undo.")
+        raise CannotUndo("This change was refused or never reached Buildium, so there is "
+                         "nothing to undo.")
     last = path.rpartition("/")[2]
 
     if method == "POST":
         if last in _OPPOSITE:
             return _plan_switch(path, last, before)
+        if last in _CLEARING:
+            return Plan("POST", path.removesuffix(last) + _CLEARING[last],
+                        body=change.get("body"),
+                        notes=["Whether any of these transactions already was so before the "
+                               "change is not known. Undoing changes them all."])
+        if last.endswith("request"):
+            raise CannotUndo("This was an action, not a record, and Buildium has no request "
+                             "that reverses it.")
         if is_upsert(path):
             return _plan_edit(index, change, now)
         return _plan_uncreate(index, change)
@@ -896,6 +923,19 @@ def drop_file(name: str) -> None:
 # ---------------------------------------------------------------------------
 # Showing it
 # ---------------------------------------------------------------------------
+
+
+def name_of(record: Any) -> str | None:
+    """What a person would call this record. Its own name, not its category's."""
+    if not isinstance(record, dict):
+        return None
+    person = " ".join(str(record[k]) for k in ("FirstName", "LastName") if record.get(k))
+    for name in (record.get("CompanyName"), record.get("Name"), record.get("Title"),
+                 record.get("Subject"), person, record.get("UnitNumber"), record.get("Memo")):
+        if name:
+            return str(name)
+    return None
+
 
 _HIDE = re.compile(r"AccountNumberUnmasked|RoutingNumber|TaxPayerId|TaxId|SSN", re.I)
 

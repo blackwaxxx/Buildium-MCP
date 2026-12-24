@@ -896,3 +896,114 @@ async def test_a_key_that_may_not_read_is_told_what_is_wrong(start):
     fake.on["GET", "/v1/vendors/5"] = httpx.Response(403, json={})
     result = await edit()
     assert result["status"] == 403 and not fake.sent("PUT")
+
+
+# -- reading the history ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("record, name", [
+    ({"CompanyName": "Acme", "Category": {"Name": "Plumbing"}}, "Acme"),
+    ({"FirstName": "Ann", "LastName": "Smith"}, "Ann Smith"),
+    ({"Name": "Elm"}, "Elm"), ({"Category": {"Name": "Plumbing"}}, "New Plumbing"),
+])
+async def test_a_change_is_listed_under_the_records_own_name(start, record, name):
+    start({"/v1/vendors/5": {"Id": 5, **record}})
+    await edit()
+    row = server.list_changes()["changes"][0]
+    assert row["name"] == name
+
+
+async def test_a_listed_change_says_which_fields(start):
+    start({"/v1/vendors/5": VENDOR})
+    await edit()
+    row = server.list_changes()["changes"][0]
+    assert "CompanyName" in row["changed"] and "PrimaryEmail" in row["changed"]
+    assert row["host"] == "apisandbox.buildium.com"
+
+
+async def test_the_list_can_start_at_a_date(start):
+    start({"/v1/vendors/5": VENDOR})
+    await edit()
+    assert server.list_changes(since="2000-01-01")["total"] == 1
+    assert server.list_changes(since="2999-01-01")["changes"] == []
+    assert "2026-12-24" in server.list_changes(since="last week")["error"]
+
+
+async def test_a_change_with_no_reading_after_it_is_not_shown_as_a_wipe(start):
+    fake = start({"/v1/vendors/5": VENDOR})
+    fake.on["PUT", "/v1/vendors/5"] = httpx.Response(500, json={})
+    await edit()
+    change = server.list_changes(change_id=server.list_changes()["changes"][0]["id"])["change"]
+    assert "changed" not in change
+
+
+async def test_a_blocked_undo_names_the_later_change(start):
+    start({"/v1/vendors/5": VENDOR})
+    first = (await edit())["change"]["id"]
+    second = (await edit(body={"CompanyName": "Third"}))["change"]["id"]
+    refused = await server.undo_change(first, confirm=True)
+    assert refused["ok"] is False and second in refused["error"]
+    assert (await server.undo_change(second, confirm=True))["ok"] is True
+    assert (await server.undo_change(first, confirm=True))["ok"] is True
+
+
+async def test_an_upload_storage_never_confirmed_can_be_looked_for(start, tmp_path, monkeypatch):
+    from buildium_mcp.client import BuildiumClient, BuildiumError
+    source = tmp_path / "a.pdf"
+    source.write_bytes(b"x")
+    folder = "/v1/bills/9/files"
+    fake = start({folder: [{"Id": 40, "PhysicalFileName": "abc.pdf"}]})
+    fake.on["POST", f"{folder}/uploads"] = httpx.Response(
+        201, json={"UploadUrl": "https://s3.example/x", "PhysicalFileName": "abc.pdf"})
+
+    async def cut_off(self, *a, **k):
+        raise BuildiumError("cut off", uncertain=True)
+
+    monkeypatch.setattr(BuildiumClient, "_transfer", cut_off)
+    made = await server.upload_file(str(source), "A", 1, upload_path=f"{folder}/uploads")
+    preview = await server.undo_change(made["change"]["id"])
+    assert preview["ok"] is True and preview["would_send"]["path"] == f"{folder}/40"
+
+
+async def test_clearing_transactions_is_undone_by_unclearing_them(start):
+    base = "/v1/bankaccounts/2/reconciliations/3"
+    fake = start({})
+    for ending in ("cleartransactionsrequest", "uncleartransactionsrequest"):
+        fake.on["POST", f"{base}/{ending}"] = httpx.Response(204)
+    made = await edit(f"{base}/cleartransactionsrequest", "POST", {"TransactionIds": [7, 8]})
+    result = await server.undo_change(made["change"]["id"], confirm=True)
+    assert result["ok"] is True and result["notes"]
+    last = fake.sent("POST")[-1]
+    assert last.url.path.endswith("/uncleartransactionsrequest")
+    assert json.loads(last.content) == {"TransactionIds": [7, 8]}
+
+
+async def test_an_action_is_not_called_a_record(start):
+    path = "/v1/bankaccounts/2/reconciliations/3/finalizerequest"
+    fake = start({})
+    fake.on["POST", path] = httpx.Response(204)
+    made = await edit(path, "POST", {})
+    assert "delete" not in made["change"]["undo"] and "reverses" in made["change"]["undo"]
+
+
+async def test_undoing_a_create_shows_what_will_go(start):
+    start({})
+    made = await edit("/v1/associations/3/boardmembers", "POST", {"BoardPositionType": "President"})
+    preview = await server.undo_change(made["change"]["id"])
+    assert preview["deletes"]["BoardPositionType"] == "President"
+
+
+async def test_an_unusable_log_is_not_an_empty_one(start, tmp_path):
+    (tmp_path / "file").write_text("x")
+    start({}, BUILDIUM_CHANGE_LOG=str(tmp_path / "file" / "x.log"))
+    assert server.list_changes()["ok"] is False
+    assert (await server.undo_change("x"))["ok"] is False
+
+
+def test_a_listed_value_goes_back_as_the_request_spells_it():
+    from buildium_mcp.changes import rebuild
+    index = runtime.get_index()
+    schema = index.body_schema(index.get("PUT", "/v1/bankaccounts/{bankAccountId}"))
+    assert rebuild(index, schema, {"BankAccountType": "checking"}) == {
+        "BankAccountType": "Checking"}
+    assert rebuild(index, schema, {"BankAccountType": "Offshore"}) == {}

@@ -116,6 +116,10 @@ class ReadOnlyTransportGuard(httpx.AsyncBaseTransport):
 class BuildiumError(RuntimeError):
     """An API error already translated into something actionable."""
 
+    physical_file_name: str | None = None
+    # What to tell the caller about the change log entry of a failed write.
+    change: dict[str, Any] | None = None
+
     def __init__(self, message: str, *, status: int | None = None, uncertain: bool = False):
         super().__init__(message)
         self.status = status
@@ -538,8 +542,13 @@ class BuildiumClient:
                 status=ticket.status,
             )
         signed_headers = {k: str(v) for k, v in (data.get("Headers") or {}).items()}
-        resp = await self._transfer("PUT", upload_url, "upload", request_path,
-                                    content=file_bytes, headers=signed_headers)
+        try:
+            resp = await self._transfer("PUT", upload_url, "upload", request_path,
+                                        content=file_bytes, headers=signed_headers)
+        except BuildiumError as exc:
+            # The only way to look for the file later.
+            exc.physical_file_name = data.get("PhysicalFileName")
+            raise
         # 3xx too: a PUT is not redirected, so the bytes landed nowhere.
         if resp.status_code >= 300:
             # Only the code: the rest of an S3 error quotes the access key and

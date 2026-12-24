@@ -28,7 +28,7 @@ from .banner import configure_logging, emit_banner
 from .changes import CannotUndo, NotRecorded
 from .client import BuildiumError, Response, Scan
 from .config import is_download_request_path, is_upload_request_path
-from .guards import GuardViolation, check_write, extract_name
+from .guards import GuardViolation, check_write
 from .hints import query_note
 from .runtime import (
     Runtime,
@@ -587,7 +587,9 @@ async def _write(
     except BuildiumError as exc:
         result = changes.UNKNOWN if exc.uncertain else changes.FAILED
         problem = log.finish(change_id, {"result": result, "status": exc.status,
-                                         "error": str(exc)})
+                                         "error": str(exc),
+                                         **({"physical_file_name": exc.physical_file_name}
+                                            if exc.physical_file_name else {})})
         if exc.uncertain or problem:
             exc.change = {"id": change_id, "result": result,
                           **({"warning": problem} if problem else {})}
@@ -653,13 +655,26 @@ def _outcome(rt: Runtime, method: str, path: str, body: Any, reply: Any) -> dict
     return out
 
 
-def _refuse_if_changed(later: list[tuple[str, Any, Any]]) -> None:
+def _refuse_if_changed(later: list[tuple[str, Any, Any]], by: str | None = None) -> None:
     if later:
         fields = ", ".join(f for f, _a, _b in later[:8])
         raise CannotUndo(
             f"The record has been changed since: {fields}. Undoing would discard that too. "
+            + (f"This server made a later change to it, {by}: undo that one first, or "
+               if by else "") +
             "buildium_list_changes with this change_id shows the old values, to put back "
             "the ones you want with an ordinary edit.")
+
+
+def _later_change(rt: Runtime, change: dict[str, Any]) -> str | None:
+    """The newest change to the same record that still stands."""
+    recorded, _unreadable = rt.changes.read()
+    ids = [c["id"] for c in recorded]
+    for c in reversed(recorded[ids.index(change["id"]) + 1:]):
+        if (c["path"] == change["path"] and c["result"] == changes.DONE
+                and not c.get("undone_by") and not c.get("undoes")):
+            return c["id"]
+    return None
 
 
 def _wrong_account(rt: Runtime, change: dict[str, Any]) -> str | None:
@@ -694,6 +709,7 @@ def _undo_outlook(rt: Runtime, change: dict[str, Any]) -> dict[str, Any]:
 def list_changes(
     change_id: Annotated[str | None, Field(description="One change, with the record before and after it. Omit for the list.")] = None,
     limit: Annotated[int, Field(ge=1, le=500, description="Most changes to list.")] = 20,
+    since: Annotated[str | None, Field(description="Only changes made on or after this date, written 2026-12-24.")] = None,
 ) -> dict[str, Any]:
     """List the changes this server has made in Buildium, newest first: what was
     sent, whether it worked, and whether it can be undone.
@@ -703,29 +719,51 @@ def list_changes(
     the log on this machine; edits made in Buildium itself are not in it.
     """
     rt = get_runtime()
-    if rt.changes.off:
-        return _err(InvalidArgument("BUILDIUM_CHANGE_LOG is off, so changes are not recorded."))
-    if change_id:
-        try:
-            change = rt.changes.get(change_id)
-        except CannotUndo as exc:
-            return _err(exc)
-        changed = changes.differences(change.get("before"), change.get("after"))
-        if change.get("saved_file"):
-            change["saved_file"] = str(paths.deleted_files_dir() / change["saved_file"])
-        return {"ok": True, "change": {
-            **changes.presentable(change), **_undo_outlook(rt, change),
-            "changed": _listed(change, changed, "before", "after")}}
+    try:
+        _log_or_refuse(rt)
+        if change_id:
+            return {"ok": True, "change": _detail(rt, rt.changes.get(change_id))}
+    except (CannotUndo, NotRecorded) as exc:
+        return _err(exc)
+    if since and not re.fullmatch(r"\d{4}-\d\d-\d\d", since):
+        return _err(InvalidArgument(f"{since!r} is not a date. Write it like 2026-12-24."))
     recorded, unreadable = rt.changes.read()
-    rows = [{"id": c["id"], "when": c["ts"], "account": c["host"],
+    # Days as they were here, not in the log's UTC.
+    recorded = [c for c in recorded if not since or changes.local_day(c["ts"]) >= since]
+    rows = [{"id": c["id"], "when": c["ts"], "host": c["host"],
              "what": f"{c['method']} {c['path']}",
-             "name": extract_name(c.get("before")) or extract_name(c.get("body")),
-             "result": c["result"], **_undo_outlook(rt, c),
+             "name": changes.name_of(c.get("before")) or changes.name_of(c.get("body")),
+             "result": c["result"], **_changed_fields(rt, c), **_undo_outlook(rt, c),
              **{k: c[k] for k in ("undoes", "undone_by") if c.get(k)}}
             for c in reversed(recorded[-limit:])]
     out = {"ok": True, "total": len(recorded), "changes": rows, "log": str(rt.changes.path)}
     if unreadable:
         out["unreadable_lines"] = unreadable
+    return out
+
+
+def _log_or_refuse(rt: Runtime) -> None:
+    if rt.changes.off:
+        raise CannotUndo("BUILDIUM_CHANGE_LOG is off, so changes are not recorded.")
+    rt.changes.ensure_usable()
+
+
+def _changed_fields(rt: Runtime, change: dict[str, Any]) -> dict[str, list[str]]:
+    """The names of the fields an edit changed, if it was read before and after."""
+    if change.get("before") is None or change.get("after") is None:
+        return {}
+    found = changes.edited_differences(rt.index, change, change["before"], change["after"])
+    return {"changed": [name for name, _a, _b in found][:12]}
+
+
+def _detail(rt: Runtime, change: dict[str, Any]) -> dict[str, Any]:
+    out = {**changes.presentable(change), **_undo_outlook(rt, change)}
+    del out["account"]  # a fingerprint; `host` is what means something
+    if change.get("saved_file"):
+        out["saved_file"] = str(paths.deleted_files_dir() / change["saved_file"])
+    if change.get("before") is not None and change.get("after") is not None:
+        out["changed"] = _listed(change, changes.differences(
+            change["before"], change["after"]), "before", "after")
     return out
 
 
@@ -760,9 +798,8 @@ async def undo_change(
     undone.
     """
     rt = get_runtime()
-    if rt.changes.off:
-        return _err(InvalidArgument("BUILDIUM_CHANGE_LOG is off, so changes are not recorded."))
     try:
+        _log_or_refuse(rt)
         if not confirm:
             return await _undo(rt, change_id, confirm)
         path = rt.changes.get(change_id)["path"]
@@ -809,12 +846,14 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
     before = change.get("before")
     edit = plan.method in ("PUT", "PATCH") or changes.is_upsert(plan.path)
     out: dict[str, Any] = {"ok": True, "applied": False,
-                           "undoes": f"{change['method']} {change['path']}"}
+                           "undoing": f"{change['method']} {change['path']}"}
     if edit:
         lost = plan.not_restorable
         out["restores"] = _listed(
             change, [d for d in changes.edited_differences(rt.index, change, now, before)
              if d[0] not in lost], "now", "restored_to")
+    elif plan.method == "DELETE" and now is not None:
+        out["deletes"] = changes.presentable(now)
     notes += plan.notes
     if notes:
         out["notes"] = notes
@@ -882,9 +921,11 @@ async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list
         return now, []  # only whether it is active is being put back
     if not done or "after" not in change:
         return now, ["What this change left behind was not recorded, so it cannot be told "
-                     "apart from later edits. Check what is listed under `restores`."]
+                     "apart from later edits. Check that nothing listed here is somebody "
+                     "else's work."]
     _refuse_if_changed(changes.edited_differences(rt.index, change, after, now)
-                       if change.get("state_path") else changes.differences(after, now))
+                       if change.get("state_path") else changes.differences(after, now),
+                       by=_later_change(rt, change))
     return now, []
 
 
