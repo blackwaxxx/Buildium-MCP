@@ -208,8 +208,8 @@ def main() -> None:
       "in `hints.py`, including `/v1/generalledger` and the six "
       "dated `/v1/bankaccounts/{id}/*` collections |")
     w("| Request bodies declare **no required fields at the top level** — they "
-      "are wrapped in a single-member `allOf` | 105 of the 106 POSTs that take a body; fixed by "
-      "flattening in `spec.py` |")
+      "are wrapped in a single-member `allOf` | 105 of the 106 POSTs that take a "
+      "body; fixed by flattening in `spec.py` |")
     w("| `/v1/bills` requires `frompaiddate` **and** `topaiddate`, neither "
       "marked required | `/v1/bills` |")
     w("| `/v1/inventoryassets` and `/v1/inventorystorages` require "

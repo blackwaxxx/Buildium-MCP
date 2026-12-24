@@ -433,6 +433,8 @@ async def test_limits_are_bounded_in_the_schema():
     for tool in await server.mcp.list_tools():
         limit = tool.parameters.get("properties", {}).get("limit")
         assert limit is None or limit["minimum"] == 1, tool.name
+        offset = tool.parameters.get("properties", {}).get("offset")
+        assert offset is None or offset["minimum"] == 0, tool.name
 
 
 def test_search_refuses_a_method_that_does_not_exist():

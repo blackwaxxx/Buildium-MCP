@@ -84,8 +84,9 @@ USER_CONFIG: dict[str, dict[str, Any]] = {
             "to your live account, but unless \"Allow changing records this "
             "session did not create\" is also on, it can only create new "
             "records named with the ZZ-MCPTEST- prefix and work on those. To "
-            "let it edit or add to your existing records, turn on both. Leave off until you have used read-only for a while. Has no "
-            "effect in the sandbox."
+            "let it edit or add to your existing records, turn on both. Leave "
+            "off until you have used read-only for a while. Has no effect in "
+            "the sandbox."
         ),
         "default": False,
         "required": False,

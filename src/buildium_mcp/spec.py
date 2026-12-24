@@ -465,12 +465,11 @@ class SpecIndex:
         """Rank endpoints by how much of the query they match.
 
         A word counts most in the path, slightly less in the summary, tag or
-        operation ID, less again through a synonym, and a little where it only
-        names a field the endpoint returns or accepts, where it also carries the
-        least weight. Rare words outweigh
-        common ones: in "tenant balance", half the API is about tenants. Exact
-        substring hits on the path are boosted, since callers usually know
-        roughly what resource they want ("lease transactions", "work orders").
+        operation ID, less again through a synonym, and very little where it only
+        names a field the endpoint returns or accepts. Rare words outweigh common
+        ones: in "tenant balance", half the API is about tenants. Exact substring
+        hits on the path are boosted, since callers usually know roughly what
+        resource they want ("lease transactions", "work orders").
         """
         tokens = _tokenize(query)
         words = [_stem(t) for t in tokens if t not in _STOPWORDS] or [_stem(t) for t in tokens]

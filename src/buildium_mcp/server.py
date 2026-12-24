@@ -147,6 +147,7 @@ ExcludeFixtures = Annotated[bool, Field(
                 "either way.")]
 Limit = Annotated[int, Field(ge=1, description="Records per page, 1-1000.")]
 Offset = Annotated[int, Field(
+    ge=0,
     description="How many records to skip. Use next_offset from the previous page.")]
 PropertyId = Annotated[int | None, Field(description="Only this rental property.")]
 
@@ -241,7 +242,8 @@ def search_endpoints(
     """Find Buildium API endpoints by keyword.
 
     Searches paths, summaries, tags, operation IDs and field names across all
-    462 operations, and knows common synonyms. Start here when you don't already know the exact path.
+    462 operations, and knows common synonyms. Start here when you don't
+    already know the exact path.
     """
     if method and method.lower() not in HTTP_METHODS:
         return _err(InvalidArgument(
@@ -334,7 +336,9 @@ async def call_endpoint(
     field at all is allowed against the sandbox but refused against production,
     since nothing on it could carry the prefix. Updates and deletes only work
     on records created this session, and off the sandbox so do creates under
-    an existing record, such as a lease renewal.
+    an existing record, such as a lease renewal. Also refused off the sandbox:
+    fields the endpoint does not declare, and anything that would message real
+    people.
     """
     return await _call(get_runtime(), method, path, query, body, fields,
                        confirm=confirm, all_pages=all_pages, count_only=count_only)
@@ -402,6 +406,9 @@ async def _call(
     if method.upper() == "POST" and isinstance(resp.data, dict):
         rt.tracker.record(request_path, resp.data.get("Id"), body)
 
+    if method.upper() == "GET" and isinstance(resp.data, str):
+        return _err(rt.client.not_json(request_path, resp.status))
+
     # A list is one page of a collection. Say so, or 50 of 240 leases reads as
     # all of them.
     if method.upper() == "GET" and isinstance(resp.data, list):
@@ -439,7 +446,8 @@ def created_fixtures() -> dict[str, Any]:
     mode. Also appended to a file, named in `log`, so they can be cleaned up
     after the process is gone."""
     rt = get_runtime()
-    return {"ok": True, "created": rt.tracker.summary(), "log": str(rt.config.artifact_log) if rt.config.artifact_log else None}
+    log = rt.config.artifact_log
+    return {"ok": True, "created": rt.tracker.summary(), "log": str(log) if log else None}
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +499,7 @@ def _same_file(a: Path, b: Path) -> bool:
 @_guarded
 async def upload_file(
     file_path: Annotated[str, Field(description="Path to the file on this machine. Hidden files, *.env files and this server's own configuration are refused.")],
-    title: Annotated[str, Field(description="The file's title in Buildium. In 'fixtures' write mode it must start with the fixture prefix (see buildium_health).")],
+    title: Annotated[str, Field(description="The file's title in Buildium. In 'fixtures' write mode it must start with the fixture prefix (see buildium_health). Only /v1/files/uploads keeps one; not_sent in the result lists what another upload path does not take.")],
     category_id: Annotated[int, Field(description="File category, from GET /v1/files/categories. Buildium rejects the upload without a real one.")],
     entity_type: Annotated[str, Field(description="What the file is attached to: Rental, Lease, Tenant, Vendor, Association, RentalOwner, RentalUnit, and so on.")] = "Rental",
     entity_id: Annotated[int | None, Field(description="The ID of that record.")] = None,
@@ -540,8 +548,12 @@ async def upload_file(
     resolved = rt.index.resolve_path("POST", upload_path)
     assert resolved is not None, "an upload path is always in the spec"
     endpoint, upload_path = resolved
-    metadata = {name: value for name, value in metadata.items()
-                if rt.index.unknown_field(endpoint, {name: value}) is None}
+    not_sent = sorted(name for name in metadata
+                      if rt.index.unknown_field(endpoint, {name: metadata[name]}))
+    metadata = {name: value for name, value in metadata.items() if name not in not_sent}
+    # Images require it. Off, so that an upload never publishes anything.
+    if rt.index.unknown_field(endpoint, {"ShowInListing": False}) is None:
+        metadata["ShowInListing"] = False
 
     try:
         check_write("POST", upload_path, metadata, rt.tracker, confirm=False,
@@ -558,7 +570,8 @@ async def upload_file(
         result = await rt.client.upload_file(upload_path, metadata, payload, source.name)
     except BuildiumError as exc:
         return _err(exc)
-    return {"ok": True, **result, "title": title}
+    return {"ok": True, **result, "title": metadata.get("Title"),
+            **({"not_sent": not_sent} if not_sent else {})}
 
 
 _TAKEN = "{} already exists. Pass overwrite=true to replace it, or choose another name."
@@ -813,9 +826,7 @@ async def _get_list(
         return _err(exc)
     rows = [] if resp.data is None else resp.data
     if not isinstance(rows, list):
-        return _err(BuildiumError(
-            f"GET {path} should return a list and sent something else. Buildium may be "
-            "down for maintenance; try again later.", status=resp.status))
+        return _err(rt.client.not_json(path, resp.status))
     return _list_result(rows, limit, offset, fields,
                         fixture_prefix=rt.config.fixture_prefix,
                         exclude_fixtures=exclude_fixtures, total=resp.total)

@@ -401,8 +401,8 @@ def load_config(env_files_loaded: list[str] | None = None) -> Config:
     if not host:
         raise ConfigError(f"BUILDIUM_BASE_URL is not a valid URL: {without_userinfo(base_url)!r}. "
                           "It must start with https://.")
-    # Every request carries the client secret in a header. The read-only modes
-    # also check this in the transport; the others have no such guard.
+    # Every request carries the client secret in a header. The client checks this
+    # again on each one.
     if urlparse(base_url).scheme != "https":
         raise ConfigError(
             f"BUILDIUM_BASE_URL must start with https://, not {without_userinfo(base_url)!r}: "

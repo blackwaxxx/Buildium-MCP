@@ -26,10 +26,10 @@ Ten curated shortcuts cover the reads that come up constantly, so routine
 questions skip the dance. Two file tools exist because Buildium's file flow
 cannot be expressed through the gateway at all.
 
-Indexing the whole 2.7MB document costs well under a tenth of a second at startup, so nothing here
-is lazy for performance reasons. `$ref` resolution *is* on demand, capped at
-depth 6 with cycle breaking, because a fully resolved schema graph is both
-enormous and circular.
+Indexing the whole 2.7MB document costs well under a tenth of a second at
+startup, so nothing here is lazy for performance reasons. `$ref` resolution *is*
+on demand, capped at depth 6 with cycle breaking, because a fully resolved
+schema graph is both enormous and circular.
 
 ## Layers
 
@@ -61,7 +61,8 @@ whether a request may leave the process. Three places call it:
    allowlist — only `GET`, `HEAD` and `OPTIONS` pass — so `TRACE`, `PROPFIND` or
    a mistyped `P0ST` are refused rather than waved through as "not a write". It
    is installed only in the two read-only modes; in `sandbox` and
-   `production-write` the client talks to httpx's default transport.
+   `production-write` the client talks to httpx's default transport. In every
+   mode a request hook refuses anything not going to Buildium over https.
 2. **`BuildiumClient.request`** — advisory. Runs on the caller's un-normalized
    string purely to produce a clean error and an audit record, so it may be
    marginally stricter than the transport. That is fine.
@@ -111,11 +112,11 @@ file type unreachable.
 
 `writes_allowed` is an allowlist — `self in (SANDBOX, PRODUCTION_WRITE)`, not
 `self is not PRODUCTION_READONLY`. Phrased as a denylist, adding a mode silently
-grants it write access, because every site that decides
-whether to install a guard asks `writes_allowed` and nothing iterates the enum.
-That is not hypothetical: it is exactly what happened when
-`production-readonly-files` was first added, and the fix is why two tests now
-iterate every member and assert exact sets.
+grants it write access, because every site that decides whether to install a
+guard asks `writes_allowed` and nothing iterates the enum. That is not
+hypothetical: it is exactly what happened when `production-readonly-files` was
+first added, and the fix is why two tests now iterate every member and assert
+exact sets.
 
 ## Two factors to reach production
 

@@ -15,7 +15,10 @@
   or as "" is refused rather than skipped, a record with a name of its own must
   carry the prefix there, and an update may not rename a record out of the
   prefix.
-- `fixtures` mode no longer sends emails or announcements from a live account.
+- `fixtures` mode sends nothing to real people from a live account. Emails and
+  announcements are refused, and so is any body with a switch that would do it
+  (`SendWelcomeEmail`, `SendEmailReceipt`, `ShareWithRentalOwners` and the like)
+  or replace a live record (`ReplaceExistingOwnershipAccount`) turned on.
 - `buildium_health` re-read the `.env` files on every call, so checking it could
   switch `BUILDIUM_WRITE_MODE` to `open` in a running server. Configuration is
   now read once.
@@ -25,11 +28,11 @@
   folder. They are now compared as files.
 - A key or secret with a line break in it was quoted whole in the error message
   and `run.log`. It is refused at startup, unseen, and credentials are removed
-  from anything logged or returned. A partly configured server no longer shows
+  from the log and from every error message. A partly configured server no longer shows
   the ends of the secret, nor a password written into `BUILDIUM_BASE_URL`, and a
   storage error reports its code rather than text that quotes the access key.
 - The credentialed HTTP client refuses any request that is not to Buildium over
-  https in every mode, and one whose `target` differs from its URL.
+  https in every mode, and one that sets httpx's `target` extension.
 - `BUILDIUM_BASE_URL` must be https. An `http://` address was accepted in the
   modes that allow writes, and sent the client secret unencrypted.
 - A file download no longer follows a redirect to a plain-http address, and a
@@ -56,14 +59,13 @@
   "order".
 - The live test scripts refuse to run against anything but the sandbox, and
   `stdio_check.py` uses the endpoints that replaced the retired appliance ones.
-
 - An unexpected exception in a tool is returned as an error, with URLs and
   credentials removed. A create whose reply held NaN or a broken character was
   reported as failed. A save location that cannot be used is refused before the
   file is fetched.
 
 Read tools that returned a partial or wrong answer with nothing to say so:
-- `buildium_get` passed on any query parameter. Buildium ignores one it does not
+- `buildium_get` and `buildium_call_endpoint` passed on any query parameter. Buildium ignores one it does not
   know and returns everything, so `leaseids=5` on `/v1/leases` came back with
   all the leases, and so did `LeaseStatuses`, which it reads only in lower case.
   A parameter or listed value the endpoint does not have is now refused, with
@@ -116,6 +118,15 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   header. The code assumed there was no total. Paging also no longer needs an
   extra request to find the end of a collection.
 - `truncated_at` is where reading stopped, which is the cap only if that is why.
+- `all_pages` always reads 1000 records a page, whatever `limit` says. A result
+  that stops short has `next_offset` and a `truncation_note`.
+- `buildium_search_endpoints` refuses a `method` that does not exist, and
+  `offset` may not be negative.
+- A read answered with a web page or text is an error, not a record.
+- `buildium_upload_file` sends only the fields its endpoint takes, lists the rest
+  under `not_sent`, and sends the `ShowInListing: false` that image uploads need.
+- `buildium_lease_roster` says in `roster_note` when a lease exists but nobody on
+  it matches.
 - The roster's `tenants_seen` counts tenants on the leases asked about, not every
   tenant read on the way.
 - The server reports its own version to MCP clients rather than FastMCP's.

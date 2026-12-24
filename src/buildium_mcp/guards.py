@@ -18,7 +18,10 @@ Two modes:
 
       A create can also hang off an existing record: a renewal of a lease, a
       charge or a note on it. Off the sandbox, every record named in the path
-      must be one this process created, exactly as for an update.
+      must be one this process created, exactly as for an update. The body may
+      hold only fields the endpoint declares, and nothing that would message
+      real people or replace a live record. An update may not rename a record
+      out of the prefix.
 
   open — normal operation for when a human is present. All writes are allowed,
       but deletes still require an explicit confirm flag, and everything is
@@ -205,6 +208,26 @@ def _parent_records(path: str) -> list[str]:
 # message, so there is no harmless test version of these in a live account.
 MESSAGE_PATHS = frozenset({"/v1/communications/emails", "/v1/communications/announcements"})
 
+# Switches on other creates that do the same: SendWelcomeEmail on a lease,
+# ShareWithRentalOwners on a request. ReplaceExistingOwnershipAccount is here
+# because what it replaces is live.
+REACHES_OUT = re.compile(r"Send|Notify|ShareWith|ReplaceExisting")
+
+
+def _reaching_out(payload: Any) -> str | None:
+    """The first such switch that is on, anywhere in the body."""
+    pending = [payload]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if REACHES_OUT.match(str(key)) and value not in (None, False):
+                    return str(key)
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return None
+
 
 def check_write(
     method: str,
@@ -256,6 +279,15 @@ def check_write(
 
     if mode == "open":
         return
+
+    switch = None if tracker.config.is_sandbox else _reaching_out(body)
+    if switch:
+        raise GuardViolation(
+            f"{method} {path} refused in 'fixtures' mode: {switch} is on, and on "
+            f"{tracker.config.host} it reaches real people or replaces a live record, "
+            f"which cannot be undone. Set it to false. {_OPEN_HINT} to use it "
+            "deliberately."
+        )
 
     prefix = tracker.config.fixture_prefix
 
@@ -371,6 +403,6 @@ def _require_prefix(
             raise GuardViolation(
                 f"{method} {path} refused in 'fixtures' mode: {field_path} is "
                 f"{name!r}, which must start with {prefix!r} so test data "
-                "stays identifiable and removable. Either prefix it, or "
-                f"{_OPEN_HINT} to work with real records."
+                f"stays identifiable and removable. Prefix it. {_OPEN_HINT} to "
+                "work with real records."
             )

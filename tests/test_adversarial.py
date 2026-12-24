@@ -104,6 +104,43 @@ async def test_fixtures_mode_sends_no_messages_from_a_live_account(start, path):
     assert "people" in result["error"]
 
 
+REACHING = [
+    ("/v1/leases", {**LEASE, "Tenants": [{"FirstName": f"{P}x"}]}, "SendWelcomeEmail"),
+    ("/v1/applicants", {"FirstName": f"{P}x"}, "SendRentalApplicationEmail"),
+    ("/v1/associations/owners", {"FirstName": f"{P}x"}, "SendWelcomeEmail"),
+    ("/v1/tasks/residentrequests", {"Title": f"{P}x"}, "ShareWithRentalOwners"),
+    ("/v1/associations/ownershipaccounts", {"AssociationOwners": [{"FirstName": f"{P}x"}]},
+     "ReplaceExistingOwnershipAccount"),
+]
+
+
+@pytest.mark.parametrize("path, body, switch", REACHING)
+async def test_a_test_record_does_not_reach_anyone(start, path, body, switch):
+    """A new lease can email its tenants, and a new ownership account replace a
+    live one. Off is fine: SendWelcomeEmail is required on a lease."""
+    sent = start()
+    for on in (True, "true", 1):
+        result = await server.call_endpoint("POST", path, body={**body, switch: on})
+        assert result["ok"] is False and switch in result["error"] and sent == []
+    result = await server.call_endpoint("POST", path, body={**body, switch: False})
+    assert result["ok"] is True, result
+
+
+def test_every_field_that_reaches_someone_is_covered(index):
+    """A new spec may add one under a name the rule does not know."""
+    from buildium_mcp.guards import REACHES_OUT
+
+    found = set()
+    for schema in index.spec["components"]["schemas"].values():
+        for name, prop in (schema.get("properties") or {}).items():
+            if prop.get("type") == "boolean" and any(
+                    word in name for word in ("Send", "Notify", "Share", "Replace")):
+                found.add(name)
+    writable = {n for n in found if REACHES_OUT.match(n)}
+    assert {"SendWelcomeEmail", "SendEmailReceipt", "NotifyAssociationTenants"} <= writable
+    assert found == writable, found - writable
+
+
 async def test_our_own_record_cannot_be_renamed_out_of_sight(start):
     sent = start()
     await server.call_endpoint("POST", "/v1/vendors/categories", body={"Name": f"{P}x"})
@@ -185,6 +222,31 @@ async def test_an_upload_sends_only_what_its_endpoint_takes(start, tmp_path):
     assert json.loads(sent[0].content) == {"FileName": "in.txt"}
 
 
+async def test_an_upload_does_not_claim_a_title_it_did_not_send(start, monkeypatch, tmp_path):
+    source = tmp_path / "in.txt"
+    source.write_text("x")
+    start(production=False)
+
+    async def uploaded(*args):
+        return {"bytes_sent": 1}
+
+    monkeypatch.setattr(runtime.get_runtime().client, "upload_file", uploaded)
+    result = await server.upload_file(str(source), f"{P}x", 1, upload_path="/v1/bills/5/files/uploads")
+    assert result["ok"] is True and result["title"] is None
+    assert result["not_sent"] == ["CategoryId", "EntityType", "Title"]
+    result = await server.upload_file(str(source), f"{P}x", 1)
+    assert result["title"] == f"{P}x" and "not_sent" not in result
+
+
+async def test_an_image_upload_has_the_field_it_requires(start, tmp_path):
+    """The spec requires ShowInListing, and the tool had no way to send it."""
+    source = tmp_path / "in.jpg"
+    source.write_text("x")
+    sent = start(production=False)
+    await server.upload_file(str(source), f"{P}x", 1, upload_path="/v1/rentals/5/images/uploads")
+    assert json.loads(sent[0].content) == {"FileName": "in.jpg", "ShowInListing": False}
+
+
 # -- credentials stay out of every message ----------------------------------------------
 
 
@@ -217,6 +279,16 @@ async def test_a_network_error_never_quotes_a_credential(start):
     log = (Path(os.environ["BUILDIUM_STATE_DIR"]) / "run.log").read_text()
     for text in (result["error"], log):
         assert "SECRETVALUE1" not in text and "IDVALUE22" not in text
+
+
+@pytest.mark.parametrize("reply", [
+    lambda: httpx.Response(500, text="bad key SECRETVALUE1"),
+    lambda: httpx.Response(400, json={"UserMessage": "bad key SECRETVALUE1"}),
+])
+async def test_an_error_reply_that_echoes_a_credential_is_scrubbed(start, reply):
+    start(production=False, reply=lambda r: reply(), BUILDIUM_CLIENT_SECRET="SECRETVALUE1")
+    result = await server.get_endpoint("/v1/rentals")
+    assert result["ok"] is False and "SECRETVALUE1" not in result["error"]
 
 
 def test_a_password_in_the_base_url_is_not_repeated(monkeypatch):
@@ -296,6 +368,13 @@ async def test_a_create_with_an_odd_reply_still_reports_success(start, raw):
 async def test_a_reply_too_deep_to_read_is_still_tracked_as_text(start):
     start(production=False, reply=lambda r: httpx.Response(200, content=b"[" * 200_000))
     assert (await server.get_endpoint("/v1/vendors/1"))["ok"] in (True, False)
+
+
+@pytest.mark.parametrize("flags", [{}, {"all_pages": True}, {"count_only": True}])
+async def test_a_web_page_is_not_an_answer(start, flags):
+    start(production=False, reply=lambda r: httpx.Response(200, text="<html>Down</html>"))
+    result = await server.get_endpoint("/v1/rentals", **flags)
+    assert result["ok"] is False and "single record" not in result["error"]
 
 
 async def test_an_error_reply_with_an_odd_message_is_an_error_result(start):

@@ -19,7 +19,7 @@ tools still work, so an agent can still explore the API surface and tell the
 user exactly what is missing instead of failing blank.
 
 Both success and failure are memoized. Without that, a broken configuration is
-re-attempted once per tool call, which turns one clear error into nineteen.
+re-attempted once per tool call, which turns one clear error into one per tool.
 """
 
 from __future__ import annotations

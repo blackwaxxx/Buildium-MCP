@@ -226,6 +226,12 @@ class BuildiumClient:
     async def _stay_on_buildium(request: httpx.Request) -> None:
         _refuse_elsewhere(request)
 
+    @staticmethod
+    def not_json(path: str, status: int) -> BuildiumError:
+        return BuildiumError(
+            f"GET {path} was answered with a page or text instead of data. Buildium may "
+            "be down for maintenance; try again later.", status=status)
+
     def scrub(self, text: str) -> str:
         """Take the credentials out of text that is about to leave the process.
         An httpx error can quote the header it choked on."""
@@ -337,7 +343,10 @@ class BuildiumClient:
             # 3xx too: redirects are not followed, so there is no answer in one,
             # and passing it on made a redirected list look like an empty one.
             if resp.status_code >= 300:
-                raise self._translate(resp.status_code, data, method, path)
+                error = self._translate(resp.status_code, data, method, path)
+                # A reply can quote the header it objects to.
+                raise BuildiumError(self.scrub(str(error)), status=error.status,
+                                    payload=error.payload)
 
             return Response(
                 status=resp.status_code,
@@ -392,6 +401,8 @@ class BuildiumClient:
                 "GET", path, query={**(query or {}), "limit": limit, "offset": offset}
             )
             page = [] if resp.data is None else resp.data
+            if isinstance(page, str):
+                raise self.not_json(path, resp.status)
             if not isinstance(page, list):
                 raise BuildiumError(
                     f"GET {path} returns a single record, not a list, so there are "

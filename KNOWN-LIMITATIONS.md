@@ -48,9 +48,8 @@ In the sandbox it may be any record, because the data is disposable.
 carries the `UnitId` of an existing unit; an upload to `/v1/files/uploads`
 carries the `EntityId` it attaches to. Those references are everywhere in
 Buildium's write bodies (units, properties, GL accounts, vendors), and most
-point at records no test would ever create, so they are not checked. Some reach
-further than others: `ReplaceExistingOwnershipAccount` on a new ownership
-account replaces the one on that unit, and a new tenant can name a live lease. In
+point at records no test would ever create, so they are not checked: a new
+tenant can name a live lease, say. In
 production, a prefixed lease can therefore be created on a real unit, and a
 prefixed file attached to a real record. Fixtures mode is a guard against
 *accidental* damage, not an authorization system. For real work in production
@@ -78,15 +77,16 @@ tenant-by-tenant listing.
 
 ## A filter newer than the bundled spec is refused
 
-Buildium ignores query parameters it does not know, so `buildium_get` refuses any
-the spec does not declare. One Buildium has added since this release is refused
-too, until the spec is updated: point `BUILDIUM_SPEC_PATH` at a newer copy.
+Buildium ignores query parameters it does not know, so `buildium_get` and
+`buildium_call_endpoint` refuse any the spec does not declare. One Buildium has
+added since this release is refused too, until the spec is updated: point
+`BUILDIUM_SPEC_PATH` at a newer copy.
 
 ## A read is not a snapshot
 
 Buildium pages by offset. If records are added or removed while the pages are
-being read, one can be missed or repeated. That is detected from Buildium's
-total and reported as `complete: false`, except when one is added and another
+being read, one can be missed or repeated. Where Buildium sends a total, that is
+detected and reported as `complete: false`, except when one is added and another
 removed, which leaves the total the same.
 
 ## "Created this session" is in memory only

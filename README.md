@@ -10,7 +10,7 @@ read-only modes block writes in the transport rather than by policy.
 sandbox, on 2026-09-16: **218 of 462 operations verified, 0 broken.** That number
 is 178 GET operations + 40 writes across twelve entity families, and includes 13
 appliance operations Buildium has since retired. The remaining
-GETs are marked `needs-setup` — the sandbox holds no record of the required
+GETs are nearly all `needs-setup` — the sandbox holds no record of the required
 type, so there was no id to call them with — and each of the 184 unattempted
 writes carries its own stated reason.
 
@@ -183,7 +183,9 @@ wheel and in an editable checkout. Nothing is resolved relative to a repo root.
 | Create, payload has a name | every name in it must start with `ZZ-MCPTEST-` | unrestricted |
 | Create, payload has no name | sandbox host only | unrestricted |
 | Create under an existing record | off the sandbox, only under records created this session | unrestricted |
-| Update / delete | only records created this session | unrestricted |
+| Create with a field the spec does not list | sandbox host only | unrestricted |
+| Email, announcement, or a create that would send or share one | sandbox host only | unrestricted |
+| Update / delete | only records created this session, and any name must keep the prefix | unrestricted |
 | Delete | requires `confirm=true` | requires `confirm=true` |
 | Audit | always | always |
 
@@ -349,9 +351,10 @@ data.
 ### Filters
 
 Buildium ignores a query parameter it does not know and returns everything, and
-it knows them only in lower case. So `buildium_get` checks `query` against the
-endpoint's declared parameters and listed values, and refuses what would have
-been ignored, naming the valid ones. `buildium_describe_endpoint` lists them too.
+it knows them only in lower case. So `buildium_get` and `buildium_call_endpoint`
+check `query` against the endpoint's declared parameters and listed values. They
+correct the case of a name, and refuse one the endpoint does not have, naming
+those it does. `buildium_describe_endpoint` lists them too.
 
 ### Files
 
@@ -438,10 +441,10 @@ count over it becomes ambiguous.
 Rather than leave that to inference, list tools and `buildium_lease_roster`
 report `fixture_count` whenever records matching the fixture prefix are
 present (`fixture_tenants` in the roster), along with a note saying what it
-means. `buildium_lease_roster` also
-precomputes `multi_tenant_lease_count_excluding_fixtures`, and the matching
-lease ids when the roster is small enough to list. Pass
-`exclude_fixtures=true` to filter them out.
+means. `buildium_lease_roster` also precomputes
+`multi_tenant_lease_count_excluding_fixtures`, and the matching lease ids when
+the roster is small enough to list. Pass `exclude_fixtures=true` to filter them
+out.
 
 Nothing is dropped unless you ask, and `next_offset` keeps counting the rows
 the server returned rather than the ones left after filtering, so excluding
