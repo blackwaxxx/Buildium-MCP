@@ -3,8 +3,8 @@
 ## 0.3.0 — unreleased
 
 ### Security
-- An ID in a path must be plain ASCII digits. `/v1/leases/%31%32%33/renewals`
-  is lease 123 to Buildium, but the write guard saw no record there, so in
+- An ID in a path must be plain ASCII digits. `/v1/leases/%31%32%33/renewals` is
+  lease 123 to Buildium, but the write guard saw no record there, so in
   `fixtures` mode a create could be added to a live lease. Query strings,
   fragments and unfilled `{placeholders}` in a path are refused too.
 - In `fixtures` mode off the sandbox, a name counts as identifying a record only
@@ -28,17 +28,19 @@
   folder. They are now compared as files.
 - A key or secret with a line break in it was quoted whole in the error message
   and `run.log`. It is refused at startup, unseen, and credentials are removed
-  from the log and from every error message. A partly configured server no longer shows
-  the ends of the secret, nor a password written into `BUILDIUM_BASE_URL`, and a
-  storage error reports its code rather than text that quotes the access key.
+  from the log and from every error message. A partly configured server no
+  longer shows the ends of the secret, nor a password written into
+  `BUILDIUM_BASE_URL`, and a storage error reports its code rather than text
+  that quotes the access key.
 - The credentialed HTTP client refuses any request that is not to the configured
-  Buildium host over https in every mode, and one that sets httpx's `target` extension.
+  Buildium host over https in every mode, and one that sets httpx's `target`
+  extension.
 - `BUILDIUM_BASE_URL` must be https. An `http://` address was accepted in the
   modes that allow writes, and sent the client secret unencrypted.
 - A file download no longer follows a redirect to a plain-http address, and a
   failed transfer never quotes the signed URL.
-- Requires certifi 2026.10.19 or later, which drops certificate authorities
-  with compromised keys, and FastMCP 4.1.2 or later.
+- Requires certifi 2026.10.19 or later, which drops certificate authorities with
+  compromised keys, and FastMCP 4.1.2 or later.
 
 ### Fixed
 - A dropped connection during an upload or download raised an exception out of
@@ -58,8 +60,8 @@
 - A write that got no answer, a server error or a web page back says that it may
   have gone through, so that a charge is not posted twice. A timeout is named;
   its message was blank.
-- Records created by an endpoint that answers with a list, such as a lease charge,
-  can be updated and deleted in `fixtures` mode.
+- Records created by an endpoint that answers with a list, such as a lease
+  charge, can be updated and deleted in `fixtures` mode.
 - Asking for a method a path does not have names those it does.
 - `/v1/rentals/{propertyId}/images/order` was described as the image whose ID is
   "order".
@@ -71,19 +73,21 @@
   file is fetched.
 
 Read tools that returned a partial or wrong answer with nothing to say so:
-- `buildium_get` and `buildium_call_endpoint` passed on any query parameter. Buildium ignores one it does not
-  know and returns everything, so `leaseids=5` on `/v1/leases` came back with
-  all the leases, and so did `LeaseStatuses`, which it reads only in lower case.
-  A parameter or listed value the endpoint does not have is now refused, with
-  the valid ones, and names are sent in the case Buildium reads. So is an empty
-  filter: `propertyids: []`, from a lookup that found nothing, was no filter at
-  all. And so is a value of the wrong kind: `leasedateto=soon` returned every
-  lease. Dates are written `2026-01-31`.
-- Two filters that do not mean what they look like now come with a `query_note` in
-  the result, and a note in `buildium_describe_endpoint`. `leasedatefrom` and
-  `leasedateto` on `/v1/leases` are a start date and an end date, not a range, so
-  "leases ending in the next 60 days" came back empty. `/v1/bills` returns only
-  bills paid between its dates, leaving out unpaid ones.
+- `buildium_get` and `buildium_call_endpoint` passed on any query parameter.
+  Buildium ignores one it does not know and returns everything, so `leaseids=5`
+  on `/v1/leases` came back with all the leases, and so did `LeaseStatuses`,
+  which it reads only in lower case. A parameter or listed value the endpoint
+  does not have is now refused, with the valid ones, and names are sent in the
+  case Buildium reads. So is an empty filter: `propertyids: []`, from a lookup
+  that found nothing, was no filter at all. And so is a value of the wrong kind:
+  `leasedateto=soon` returned every lease. Dates are written `2026-01-31`, a
+  time needs its minutes, and a whole number stops at 2147483647, beyond which
+  Buildium ignores it.
+- Two filters that do not mean what they look like now come with a `query_note`
+  in the result, and a note in `buildium_describe_endpoint`. `leasedatefrom` and
+  `leasedateto` on `/v1/leases` are a start date and an end date, not a range,
+  so "leases ending in the next 60 days" came back empty. `/v1/bills` returns
+  only bills paid between its dates, leaving out unpaid ones.
 - A collection that changed while its pages were being read was called complete.
   `complete` is now false when Buildium's total moves between pages, and
   `truncation_note` says why.
@@ -91,8 +95,8 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   returned the first thousand again.
 - Endpoints that do not page were read as if they did, and could return the same
   records over and over.
-- `buildium_lease_roster` did not say whether a lease was active, past or future.
-  Each row has a `LeaseStatus` and each tenant a `Status`.
+- `buildium_lease_roster` did not say whether a lease was active, past or
+  future. Each row has a `LeaseStatus` and each tenant a `Status`.
 - `multi_tenant_lease_count_excluding_fixtures` left out a lease with two real
   tenants and a test one. A tenant with no first name was called "None".
 - `buildium_lease_roster` with `lease_status=Active` left out tenants who stayed
@@ -104,8 +108,8 @@ Read tools that returned a partial or wrong answer with nothing to say so:
 - `buildium_lease_roster` listed people who had moved out of a lease that others
   still hold. They are left out, and counted in `moved_out_excluded`.
 - `buildium_get` on a collection returned one page, 50 records by default, and
-  did not say there were more. It now reports `count`, `has_more`,
-  `next_offset` and `total_count`, as the list tools do.
+  did not say there were more. It now reports `count`, `has_more`, `next_offset`
+  and `total_count`, as the list tools do.
 - `all_pages` and `count_only` on an endpoint that returns a single record
   answered `count: 0, complete: true`. They now return an error. So does a
   redirect, which used to pass as an empty success.
@@ -124,8 +128,8 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   which did not say. It is under `env_files_searched`.
 - The Claude Desktop setting "Allow changes in production" referred to the wrong
   toggle for editing existing records.
-- `limit=0` returned a `next_offset` pointing back at the same page. The least is
-  now 1.
+- `limit=0` returned a `next_offset` pointing back at the same page. The least
+  is now 1.
 
 ### Changed
 - `total_count`, `has_more` and `complete` come from Buildium's `X-Total-Count`
@@ -137,12 +141,13 @@ Read tools that returned a partial or wrong answer with nothing to say so:
 - `buildium_search_endpoints` refuses a `method` that does not exist, and
   `offset` may not be negative.
 - A read answered with a web page or text is an error, not a record.
-- `buildium_upload_file` sends only the fields its endpoint takes, lists the rest
-  under `not_sent`, and sends the `ShowInListing: false` that image uploads need.
-- `buildium_lease_roster` says in `roster_note` when a lease exists but nobody on
-  it matches.
-- The roster's `tenants_seen` counts tenants on the leases asked about, not every
-  tenant read on the way.
+- `buildium_upload_file` sends only the fields its endpoint takes, lists the
+  rest under `not_sent`, and sends the `ShowInListing: false` that image uploads
+  need.
+- `buildium_lease_roster` says in `roster_note` when a lease exists but nobody
+  on it matches.
+- The roster's `tenants_seen` counts tenants on the leases asked about, not
+  every tenant read on the way.
 - The server reports its own version to MCP clients rather than FastMCP's.
 - Requires httpx 0.28 or later.
 
