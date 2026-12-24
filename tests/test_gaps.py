@@ -58,7 +58,7 @@ async def test_fields_apply_to_a_single_record_from_get(buildium):
 
 @pytest.mark.parametrize("query, limit, offset, more", [
     ({"limit": 100}, 100, 0, True), ({"Limit": "100", "Offset": 200}, 100, 200, False),
-    ({"limit": "lots", "offset": None}, 50, 0, True), (None, 50, 0, True),
+    ({"limit": None, "offset": None}, 50, 0, True), (None, 50, 0, True),
 ])
 async def test_get_reports_the_page_the_caller_asked_for(buildium, query, limit, offset, more):
     def handler(request):

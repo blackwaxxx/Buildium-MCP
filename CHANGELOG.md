@@ -69,7 +69,9 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   know and returns everything, so `leaseids=5` on `/v1/leases` came back with
   all the leases, and so did `LeaseStatuses`, which it reads only in lower case.
   A parameter or listed value the endpoint does not have is now refused, with
-  the valid ones, and names are sent in the case Buildium reads.
+  the valid ones, and names are sent in the case Buildium reads. So is an empty
+  filter: `propertyids: []`, from a lookup that found nothing, was no filter at
+  all.
 - A collection that changed while its pages were being read was called complete.
   `complete` is now false when Buildium's total moves between pages, and
   `truncation_note` says why.

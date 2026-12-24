@@ -438,6 +438,7 @@ def test_known_limits_name_real_endpoints(index):
     ("write a check", "/v1/bankaccounts/{bankAccountId}/checks", 3),
     ("chart of accounts", "/v1/glaccounts", 3),
     ("unpaid bills", "/v1/bills", 2),
+    ("overdue bills", "/v1/bills", 2),
     ("property photos", "/v1/rentals/{propertyId}/images", 3),
     ("outstanding balances", "/v1/leases/outstandingbalances", 3),
 ])

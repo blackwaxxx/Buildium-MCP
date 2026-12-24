@@ -140,7 +140,7 @@ AllPages = Annotated[bool, Field(
                 "whenever there is more than one page.")]
 CountOnly = Annotated[bool, Field(
     description="Follow every page, up to 100,000 records, and return only how many "
-                'there are. Use it for "how many" questions.')]
+                'there are, whatever offset says. Use it for "how many" questions.')]
 ExcludeFixtures = Annotated[bool, Field(
     description="Leave out test records, whose names start with the fixture prefix "
                 "(see buildium_health). When any are present the response says so "
@@ -387,15 +387,17 @@ async def _call(
         return await _count_all(rt, request_path, query, pages=pages)
 
     if all_pages:
-        start = _query_int(query, "offset", 0) if pages else 0
         try:
-            scan = await rt.client.scan(request_path, query, start=start, pages=pages,
-                                        max_records=MAX_AUTO_RECORDS)
+            scan = await rt.client.scan(
+                request_path, query, start=_query_int(query, "offset", 0), pages=pages,
+                max_records=MAX_AUTO_RECORDS)
         except BuildiumError as exc:
             return _err(exc)
-        return _with_data(
-            {"ok": True, "count": len(scan.records), **_completeness(scan, start=start),
-             "pages_followed": True}, scan.records, fields)
+        out = {"ok": True, "count": len(scan.records), **_completeness(scan),
+               **_page_position(scan), "pages_followed": True}
+        if scan.total is not None:
+            out["total_count"] = scan.total
+        return _with_data(out, scan.records, fields)
 
     try:
         resp = await rt.client.request(method, request_path, query=query, body=body)
@@ -716,21 +718,38 @@ MAX_AUTO_RECORDS = 1000
 MAX_SCAN_RECORDS = 100_000
 
 
-def _completeness(scan: Scan, advice: str = "", start: int = 0) -> dict[str, Any]:
-    """The part of a result that says whether it is everything, and if not, why."""
-    read = len(scan.records)
+def _completeness(scan: Scan, effect: str = "", advice: str = "") -> dict[str, Any]:
+    """The part of a result that says whether it is everything, and if not, why.
+
+    `effect` is what stopping short does to this answer, and `advice` how to
+    avoid it.
+    """
+    end = scan.start + len(scan.records)
     out: dict[str, Any] = {
         "complete": scan.complete,
-        "truncated_at": start + read if scan.stopped else None,
+        "truncated_at": end if scan.stopped else None,
     }
-    if start:
-        out["offset"] = start
+    if scan.changed:
+        # Then the effect is unknown: a record read twice can outweigh the rest.
+        effect = ("Records were also added or removed during the read."
+                  if scan.stopped else
+                  "Records were added or removed while this was being read, so one may "
+                  "be missing or repeated.")
     if scan.stopped:
-        out["next_offset"] = start + read
-    if scan.problem:
-        # The advice is about records not reached, not about ones that moved.
-        out["truncation_note"] = f"{scan.problem} {advice}".strip() if scan.stopped \
-            else scan.problem
+        out["truncation_note"] = " ".join(filter(None, (scan.stopped, effect, advice)))
+    elif scan.changed:
+        out["truncation_note"] = f"{effect} Run it again for an exact answer."
+    return out
+
+
+def _page_position(scan: Scan) -> dict[str, Any]:
+    """Where a result that lists its records sits in the collection."""
+    out: dict[str, Any] = {}
+    if scan.start:
+        out["offset"] = scan.start
+    # Not where nothing arrived, which would send the caller back here.
+    if scan.stopped and scan.records:
+        out["next_offset"] = scan.start + len(scan.records)
     return out
 
 
@@ -761,12 +780,11 @@ async def _count_all(
     result: dict[str, Any] = {
         "ok": True,
         "count": len(flags) - fixtures if exclude_fixtures else len(flags),
-        **_completeness(scan, "So the count is a lower bound. Narrow the query with a "
-                              "filter."),
+        **_completeness(scan, "So the count is a lower bound.",
+                        "Narrow the query with a filter."),
         "pages_followed": True,
         "count_only": True,
     }
-    result.pop("next_offset", None)  # a count has no pages to ask for
     if fixtures:
         result["fixture_count"] = fixtures
         result["fixtures_excluded"] = bool(exclude_fixtures)
@@ -804,9 +822,12 @@ async def _get_list(
         result: dict[str, Any] = {
             "ok": True,
             "count": len(kept),
-            **_completeness(scan, start=offset),
+            **_completeness(scan),
+            **_page_position(scan),
             "pages_followed": True,
         }
+        if scan.total is not None and not exclude_fixtures:
+            result["total_count"] = scan.total
         _with_data(result, kept, fields)
         if fixtures:
             result["fixture_count"] = len(fixtures)
@@ -1112,16 +1133,15 @@ async def lease_roster(
     left: set[tuple[int, Any]] = set()
     for person, found in (row for row in scan.records if row is not None):
         tenant_id = person["TenantId"]
-        if person.get("IsFixture") and exclude_fixtures:
-            seen[tenant_id] = person
-            continue
         staying = [item for item in found
                    # Everyone has left a past lease, and they are who was on it.
                    # Any other lease stays open when one of its tenants leaves.
                    if item[2] != "MovedOut" or item[1] == "Past"]
-        left.update((item[0], tenant_id) for item in found if item not in staying)
         if staying or not filtered:
             seen[tenant_id] = person
+        if person.get("IsFixture") and exclude_fixtures:
+            continue
+        left.update((item[0], tenant_id) for item in found if item not in staying)
         for lid, lease_state, status in staying:
             lease_states[lid] = lease_state
             roster.setdefault(lid, {})[tenant_id] = (
@@ -1135,10 +1155,10 @@ async def lease_roster(
 
     out: dict[str, Any] = {
         "ok": True,
-        **_completeness(scan, "So leases may be missing or undercounted. Pass property_id "
-                              "to narrow the query."),
+        **_completeness(scan, "So leases may be missing or undercounted.",
+                        "Pass property_id to narrow the query."),
         "lease_count": len(roster),
-        "tenants_seen": len(seen),
+        "tenants_seen": len(seen) - (fixture_tenants if exclude_fixtures else 0),
         "multi_tenant_lease_count": len(multi),
     }
     if detail:
@@ -1158,10 +1178,17 @@ async def lease_roster(
             "lease_id for lease ids and names."
         )
     if lease_id is not None and not roster and isinstance(lease.data, dict):
+        if left:
+            why = "Everyone on it has moved out."
+        elif statuses or property_id is not None:
+            why = "It does not match the other filters."
+        elif fixture_tenants:
+            why = "Its only tenants are test records, which were left out."
+        else:
+            why = "Buildium lists no tenants on it."
         out["roster_note"] = (
             f"Lease {lease_id} exists: it is {lease.data.get('LeaseStatus')}, at "
-            f"property {lease.data.get('PropertyId')}. No tenant on it matches the "
-            "other filters, or everyone on it has moved out."
+            f"property {lease.data.get('PropertyId')}. {why}"
         )
     if left:
         out["moved_out_excluded"] = len(left)

@@ -161,20 +161,13 @@ class Scan:
     # Buildium's total moved between pages. Offsets shift with it, so a record
     # can be missed or read twice even though every page arrived.
     changed: bool = False
+    # Where reading began, and the last total Buildium sent.
+    start: int = 0
+    total: int | None = None
 
     @property
     def complete(self) -> bool:
         return self.stopped is None and not self.changed
-
-    @property
-    def problem(self) -> str | None:
-        """What to tell the reader, or None when this is everything."""
-        parts = [self.stopped] if self.stopped else []
-        if self.changed:
-            parts.append("Records were added or removed while this was being read, so "
-                         "one may be missing or repeated. Run it again for an exact "
-                         "answer.")
-        return " ".join(parts) or None
 
 
 def _refuse_elsewhere(request: httpx.Request) -> None:
@@ -421,7 +414,10 @@ class BuildiumClient:
             total = known if known is not None and (known >= offset or not page) else None
 
             if total is None:
-                if not pages or len(page) < limit:
+                if not pages:
+                    start = 0  # it ignored the offset too
+                    break
+                if len(page) < limit:
                     break
             elif offset >= total:
                 break
@@ -440,7 +436,7 @@ class BuildiumClient:
                 problem = f"Stopped after {len(records)} records with more remaining."
                 break
 
-        return Scan(records, stopped=problem, changed=changed)
+        return Scan(records, stopped=problem, changed=changed, start=start, total=known)
 
     async def get_all_pages(
         self, path: str, query: dict[str, Any] | None = None, **options: Any,

@@ -283,6 +283,42 @@ async def test_a_fixture_beside_two_real_tenants_is_still_a_genuine_co_tenancy(b
     assert "0 of the 1 multi-tenant" in result["fixture_note"]
 
 
+async def test_figures_agree_when_fixtures_are_excluded(buildium):
+    def lease(status):
+        return {"Id": 61, "LeaseStatus": "Active", "Tenants": [
+            {"Id": i, "Status": status if i == 3 else "Current"} for i in (1, 2, 3)]}
+
+    for status in ("Current", "MovedOut"):
+        rows = [{"Id": i, "FirstName": "ZZ-MCPTEST-c" if i == 3 else "Ann", "Leases": [lease(status)]}
+                for i in (1, 2, 3)]
+        buildium(lambda r, rows=rows: httpx.Response(200, json=rows))
+        shown = await server.lease_roster(lease_status="Active")
+        hidden = await server.lease_roster(lease_status="Active", exclude_fixtures=True)
+        assert hidden["tenants_seen"] == hidden["roster"][0]["TenantCount"] == 2
+        assert shown.get("fixture_tenants") == hidden.get("fixture_tenants")
+
+
+async def test_a_roster_that_stops_short_offers_no_offset(buildium, monkeypatch):
+    monkeypatch.setattr(server, "MAX_SCAN_RECORDS", 100)
+    buildium(collection(250))
+    assert "next_offset" not in await server.lease_roster()
+
+
+@pytest.mark.parametrize("arguments, tenants, words", [
+    ({}, [], "no tenants"),
+    ({"exclude_fixtures": True}, [{"Id": 1, "FirstName": "ZZ-MCPTEST-a", "Leases": [{"Id": 80}]}],
+     "test"),
+    ({"lease_status": "Active"}, [_tenant(1, (80, 5, "Past"))], "filters"),
+])
+async def test_the_reason_a_lease_is_empty_is_the_real_one(buildium, arguments, tenants, words):
+    buildium(lambda r: httpx.Response(200, json=(
+        {"Id": 80, "LeaseStatus": "Past", "PropertyId": 5}
+        if r.url.path == "/v1/leases/80" else tenants)))
+    note = (await server.lease_roster(lease_id=80, **arguments))["roster_note"]
+    assert words in note
+    assert ("filters" in note) == ("lease_status" in arguments)
+
+
 async def test_a_tenant_who_left_and_came_back_is_there(buildium):
     lease = {"Id": 61, "LeaseStatus": "Active", "Tenants": [
         {"Id": 1, "Status": "MovedOut"}, {"Id": 1, "Status": "Current"}]}
@@ -368,10 +404,31 @@ async def test_a_filter_name_is_sent_in_the_case_buildium_reads(buildium):
     """LeaseStatuses=Active is ignored too, and returned all 240."""
     requests = buildium(collection(3))
     result = await server.get_endpoint(
-        "/v1/leases", query={"LeaseStatuses": "active", "PropertyIds": [1, 2]})
+        "/v1/leases", query={"LeaseStatuses": "active, past", "PropertyIds": [1, 2],
+                             "leasetypes": ["fixed"]})
     assert result["ok"] is True
     params = requests[0].url.params
-    assert params["leasestatuses"] == "active" and params.get_list("propertyids") == ["1", "2"]
+    assert params["leasestatuses"] == "Active,Past" and params["leasetypes"] == "Fixed"
+    assert params.get_list("propertyids") == ["1", "2"]
+
+
+@pytest.mark.parametrize("empty", [[], "", (), " ", "1,", ["1", ""], [None]])
+async def test_an_empty_filter_is_not_no_filter(buildium, empty):
+    """From a lookup that found nothing, [] was dropped and returned everything."""
+    requests = buildium(collection(240))
+    for name in ("propertyids", "leasestatuses"):
+        result = await server.get_endpoint("/v1/leases", query={name: empty}, all_pages=True)
+        assert result["ok"] is False and requests == [], name
+        assert name in result["error"]
+
+
+@pytest.mark.parametrize("query", [
+    {"limit": 0}, {"limit": -1}, {"offset": -5}, {"limit": "lots"}, {"offset": 1.5}, {"limit": True},
+])
+async def test_a_page_that_cannot_exist_is_refused(buildium, query):
+    requests = buildium(collection(240))
+    result = await server.get_endpoint("/v1/leases", query=query)
+    assert result["ok"] is False and requests == []
 
 
 async def test_one_filter_given_twice_is_refused(buildium):
@@ -401,6 +458,53 @@ async def test_all_pages_carries_on_from_an_offset(buildium, call):
     result = await call()
     assert result["data"][0]["Id"] == 1000 and result["count"] == 1000
     assert result["offset"] == 1000 and result["next_offset"] == 2000
+
+
+async def test_paging_on_works_where_only_a_total_is_declared(buildium):
+    """This endpoint's spec has a total and no offset; next_offset looped."""
+    buildium(collection(2300))
+    seen, offset = [], 0
+    for _ in range(4):
+        page = await server.get_endpoint("/v1/tasks/rentalownerrequests",
+                                         query={"offset": offset}, all_pages=True)
+        seen += [r["Id"] for r in page["data"]]
+        offset = page.get("next_offset")
+        if offset is None:
+            break
+    assert seen == list(range(2300))
+
+
+async def test_an_offset_an_endpoint_ignores_is_not_reported(buildium):
+    buildium(lambda r: httpx.Response(200, json=[{"Id": 1}]))
+    result = await server.get_endpoint("/v1/creditcardaccounts", query={"offset": 5}, all_pages=True)
+    assert result["count"] == 1 and "offset" not in result
+
+
+async def test_a_total_that_is_too_high_does_not_loop(buildium):
+    def handler(request):
+        reply = collection(200)(request)
+        reply.headers["X-Total-Count"] = "240"
+        return reply
+
+    buildium(handler)
+    result = await server.list_leases(offset=200, all_pages=True)
+    assert result["complete"] is False and "next_offset" not in result
+
+
+async def test_all_pages_reports_the_total(buildium):
+    """Across chained calls, a total that moved is the only sign of a change."""
+    buildium(collection(2300))
+    assert (await server.list_leases(all_pages=True))["total_count"] == 2300
+    assert "total_count" not in await server.list_leases(all_pages=True, exclude_fixtures=True)
+
+
+async def test_a_stop_and_a_change_together_give_advice_that_works(buildium, monkeypatch):
+    monkeypatch.setattr(server, "MAX_SCAN_RECORDS", 2000)
+    buildium(lambda r: collection(
+        2500 if r.url.params["offset"] == "0" else 2600)(r))
+    note = (await server.list_leases(count_only=True))["truncation_note"]
+    assert "Narrow the query" in note and "Run it again" not in note
+    assert "lower bound" not in note, "an insert can make it too high"
 
 
 async def test_count_only_counts_everything_whatever_the_offset(buildium):

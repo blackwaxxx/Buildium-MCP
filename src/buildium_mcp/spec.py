@@ -53,7 +53,7 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "landlord": ("owner",),
     "ledger": ("transaction",),
     "maintenance": ("work order",),
-    "overdue": ("outstanding balance",),
+    "overdue": ("outstanding balance", "bill"),
     "owe": ("outstanding balance",),
     "owed": ("outstanding balance",),
     "pay": ("payment",),
@@ -339,13 +339,28 @@ class SpecIndex:
                             f"results. Parameters: {valid}.")
             if name in clean:
                 return {}, f"{name!r} is given more than once, in different cases."
-            allowed = ep.query_params.get(name) or ()
-            values = value if isinstance(value, (list, tuple)) else str(value).split(",")
-            for item in values if allowed else ():
-                if str(item).strip().lower() not in {a.lower() for a in allowed}:
-                    return {}, (f"{item!r} is not a value {name!r} accepts on {ep.key}. "
-                                "Buildium would ignore it or match nothing, without "
-                                f"saying so. Values: {', '.join(allowed)}.")
+            is_list = isinstance(value, (list, tuple))
+            values = list(value) if is_list else str(value).split(",")
+            if not values or any(v is None or not str(v).strip() for v in values):
+                return {}, (f"{name!r} is empty, or has an empty item. Buildium treats "
+                            "that as no filter and returns everything. If a lookup found "
+                            "nothing to filter by, the answer is none; otherwise leave "
+                            "it out.")
+            if name in ("limit", "offset") and not (
+                    re.fullmatch(r"[0-9]{1,9}", str(value).strip())
+                    and int(value) >= (name == "limit")):
+                return {}, (f"{name!r} must be a whole number, "
+                            f"{'1' if name == 'limit' else '0'} or more, not {value!r}.")
+            spelled = {a.lower(): a for a in ep.query_params.get(name) or ()}
+            if spelled:
+                for item in values:
+                    if str(item).strip().lower() not in spelled:
+                        return {}, (f"{item!r} is not a value {name!r} accepts on "
+                                    f"{ep.key}. Buildium would ignore it or match "
+                                    "nothing, without saying so. Values: "
+                                    f"{', '.join(spelled.values())}.")
+                values = [spelled[str(item).strip().lower()] for item in values]
+                value = values if is_list else ",".join(values)
             clean[name] = value
         return clean, None
 
