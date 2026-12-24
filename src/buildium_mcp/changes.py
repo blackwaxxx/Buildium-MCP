@@ -205,7 +205,7 @@ class ChangeLog:
 
 # What an outcome line may say. The rest of a change is what was intended.
 _OUTCOME = frozenset({"result", "status", "error", "finished", "after", "after_error",
-                      "created_path", "physical_file_name"})
+                      "created_path", "physical_file_name", "after_query"})
 
 
 def _is_change(line: Any) -> bool:
@@ -284,6 +284,18 @@ def state_query(method: str, path: str, query: dict[str, Any], body: Any) -> dic
     return {k: v for k, v in found.items() if v}
 
 
+def readings_of(reply: dict[str, Any], day: Any) -> dict[str, Any] | None:
+    """A meter readings reply, or None if it has none for this day.
+
+    Buildium answers with the latest readings on or before the day asked for.
+    Taken for the day's own, last month's would be overwritten.
+    """
+    rows = [row for row in reply.get("Details") or [] if isinstance(row, dict)]
+    rows = [row for row in rows if not row.get("ReadingDate") or not day
+            or str(row["ReadingDate"])[:10] == str(day)[:10]]
+    return {**reply, "Details": rows} if rows else None
+
+
 def created_path(index: SpecIndex, path: str, body: Any, reply: Any) -> str | None:
     """The address of the record a create made, if it can be deleted there."""
     if not isinstance(reply, dict):
@@ -293,7 +305,7 @@ def created_path(index: SpecIndex, path: str, body: Any, reply: Any) -> str | No
         record_id = reply.get("TenantId") or (body or {}).get("TenantId")
     if record_id is None:
         return None
-    parent = path
+    parent = path.removesuffix("/videolinkrequests")
     if re.search(r"/customfields/entityType/[^/]+/definitions$", path):
         parent = "/v1/customfields/definitions"
     candidate = f"{parent}/{record_id}"
@@ -332,6 +344,15 @@ _MISSING = object()
 def _is_masked(name: str, value: Any) -> bool:
     return (isinstance(value, str) and _SENSITIVE.search(name) is not None
             and _MASKED.search(value) is not None)
+
+
+def _unusable(index: SpecIndex, schema: Any, value: Any) -> bool:
+    """Whether a value that was read is not one this request takes: a status only
+    Buildium sets, or text this server took a credential out of."""
+    if not isinstance(value, str):
+        return False
+    allowed = index.values(schema)
+    return "<redacted>" in value or bool(allowed and value not in allowed)
 
 
 def _dig(record: Any, dotted: str) -> Any:
@@ -385,20 +406,24 @@ def _outline(index: SpecIndex, schema: Any, depth: int = 3) -> Any:
 
 
 def rebuild(index: SpecIndex, schema: Any, record: Any, where: str = "",
-            missing: list[str] | None = None, shown: Any = None) -> Any:
+            missing: list[str] | None = None, shown: Any = None, *,
+            as_shown: bool = False) -> Any:
     """`record`, as the request body that would write it.
 
     Fields the request has and a reading cannot show are added to `missing`,
     and left out. `shown` is the schema of the reading: a field it has and the
     record does not is empty, which is something to restore, not unknown.
+
+    `as_shown` leaves masked values in, for comparing two readings rather than
+    for sending.
     """
     missing = missing if missing is not None else []
     properties, items, _open = index.shape(schema)
     shown_properties, shown_items, _open = index.shape(shown)
     if items is not None:
         rows = record if isinstance(record, list) else []
-        return [rebuild(index, items, row, f"{where}[{i}]", missing, shown_items)
-                for i, row in enumerate(rows)]
+        return [rebuild(index, items, row, f"{where}[{i}]", missing, shown_items,
+                        as_shown=as_shown) for i, row in enumerate(rows)]
     if not properties or record is None:
         return _as_number(index, schema, record)
     if isinstance(record, list):
@@ -417,12 +442,17 @@ def rebuild(index: SpecIndex, schema: Any, record: Any, where: str = "",
         value = _source(name, record)
         if value is _MISSING and _source(name, outline) is not _MISSING:
             value = None
-        if value is not _MISSING and not _is_masked(name, value):
-            value = rebuild(index, child, value, path, missing, shown_properties.get(name))
+        if value is not _MISSING and (as_shown or not (
+                _is_masked(name, value) or _unusable(index, child, value))):
+            value = rebuild(index, child, value, path, missing, shown_properties.get(name),
+                            as_shown=as_shown)
             if value is not _MISSING:
                 out[name] = value
                 continue
         missing.append(path)
+    # Buildium takes a tax ID and its type together or not at all.
+    if "TaxPayerId" in properties and "TaxPayerId" not in out and out.pop("TaxPayerType", None):
+        missing.append(f"{where}.TaxPayerType" if where else "TaxPayerType")
     return out
 
 
@@ -473,12 +503,67 @@ def _settle(wanted: Any, now: Any) -> Any:
     return out
 
 
+def _drop_dead_ids(wanted: Any, now: Any) -> Any:
+    """`wanted` without the IDs of rows that are no longer there. Buildium gives a
+    row that is written again a new one."""
+    if isinstance(wanted, dict):
+        now = now if isinstance(now, dict) else {}
+        return {k: _drop_dead_ids(v, now.get(k)) for k, v in wanted.items()}
+    if not isinstance(wanted, list):
+        return wanted
+    rows = [row for row in (now if isinstance(now, list) else []) if isinstance(row, dict)]
+    live = {row.get("Id") for row in rows}
+    out = []
+    for i, row in enumerate(wanted):
+        if isinstance(row, dict):
+            row = _drop_dead_ids(row, rows[i] if i < len(rows) else None)
+            if row.get("Id") not in live:
+                row = {k: v for k, v in row.items() if k != "Id"}
+        out.append(row)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Comparing two readings of a record
 # ---------------------------------------------------------------------------
 
+
+def _without_row_ids(value: Any) -> Any:
+    if isinstance(value, list):
+        return [{k: _without_row_ids(v) for k, v in row.items() if k != "Id"}
+                if isinstance(row, dict) else row for row in value]
+    if isinstance(value, dict):
+        return {k: _without_row_ids(v) for k, v in value.items()}
+    return value
+
+
+def edited_differences(
+    index: SpecIndex, change: dict[str, Any], a: Any, b: Any,
+) -> list[tuple[str, Any, Any]]:
+    """Where two readings differ in something this change's request can write.
+
+    The rest is not what an edit did or an undo can discard: a bank balance
+    moves, and the rows of a bill get new IDs each time it is saved.
+    """
+    resolved = index.resolve_path(change["method"], change["path"])
+    if resolved is None or change.get("state_path") != _own_state(index, change):
+        return differences(a, b)
+    schema = index.body_schema(resolved[0])
+    shown = _shown(index, change["state_path"])
+    left, right = (_without_row_ids(rebuild(index, schema, x, shown=shown, as_shown=True))
+                   if x is not None else None for x in (a, b))
+    return differences(left, right)
+
+
+def _own_state(index: SpecIndex, change: dict[str, Any]) -> str | None:
+    """Where the state is read, if a reading there has the fields of the request."""
+    path = change["path"]
+    if path.endswith("/order"):
+        return path.rpartition("/")[0]
+    return path if index.resolve_path("GET", path) else None
+
 # Buildium's own bookkeeping. It moves without anybody changing the record.
-_VOLATILE = re.compile(r"^(LastUpdated\w*|LastModified\w*|Href|\w*Url)$")
+_VOLATILE = re.compile(r"^(LastUpdated\w*|LastModified\w*|Href|\w*Url|Balance)$")
 
 
 def differences(a: Any, b: Any, where: str = "") -> list[tuple[str, Any, Any]]:
@@ -550,7 +635,8 @@ def plan_undo(index: SpecIndex, change: dict[str, Any], now: Any = None) -> Plan
     if before is None:
         # The edit created it: a listing, or a set of meter readings.
         if "before" in change and may_be_absent(method, path):
-            return Plan("DELETE", path, change.get("state_query") or {},
+            return Plan("DELETE", path,
+                        change.get("after_query") or change.get("state_query") or {},
                         notes=["There was nothing here before, so undoing deletes it."])
         raise CannotUndo("What was here before is not in the change log.")
     if last != "order" and change.get("state_path") != path:
@@ -575,7 +661,8 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
     now = now if now is not None else change.get("after")
     shown = _shown(index, change.get("state_path") or change["path"])
     wanted = rebuild(index, schema, change["before"], missing=missing, shown=shown)
-    current = rebuild(index, schema, now, shown=shown) if now is not None else {}
+    current = (rebuild(index, schema, now, shown=shown, as_shown=True)
+               if now is not None else {})
     sent = change.get("body")
 
     if isinstance(wanted, list):
@@ -583,14 +670,16 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
         had = {row.get("DefinitionId") for row in wanted}
         wanted += [{**row, "RawValue": None} for row in current
                    if row.get("DefinitionId") not in had]
-        return Plan("POST", change["path"], body=wanted)
+        return Plan("POST", change["path"], body=_drop_dead_ids(wanted, current))
 
-    body = _settle(wanted, current)
+    # What the edit added in a field that is now shown masked is still cleared.
+    body = _drop_dead_ids(_settle(wanted, {k: v for k, v in current.items()
+                                           if k not in missing}), current)
     if change["method"] == "PATCH":
         # A PATCH touches only what it names, and so does its reverse.
-        keys = set(sent) if isinstance(sent, dict) else set()
-        body = {k: v for k, v in body.items() if k in keys}
-        missing = [m for m in missing if re.split(r"[.\[ ]", m)[0] in keys]
+        keys = {str(k).lower() for k in sent} if isinstance(sent, dict) else set()
+        body = {k: v for k, v in body.items() if k.lower() in keys}
+        missing = [m for m in missing if re.split(r"[.\[ ]", m)[0].lower() in keys]
     if not body:
         raise CannotUndo("Buildium does not show the fields this changed, so what they "
                          f"were is not known: {', '.join(missing) or 'none are recorded'}.")
@@ -602,17 +691,42 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
         notes.append(f"{', '.join(posted)} was acted on when the change was made, and an "
                      "undo cannot take that back. It is not sent again.")
     missing = [name for name in missing if not _HAPPENS_ONCE.match(name)]
+    if isinstance(sent, dict) and sent.get("BackdateCharges"):
+        notes.append("The charges the edit backdated stay posted.")
     kept = _keep_unreadable(body, sent, missing)
     if kept:
         notes.append(f"Buildium does not show {', '.join(kept)} in full, so the undo "
                      "leaves what the edit set.")
     lost = [name for name in missing if name not in kept]
+    _refuse_if_required(index, schema, lost)
     if lost and change["method"] == "PUT":
-        notes.append(f"Buildium does not show {', '.join(lost)} in full, so if there was "
-                     "a value, neither the edit nor this undo carries it. Check it in "
+        notes.append(f"Buildium does not show {', '.join(lost)} in a form that can be sent "
+                     "back, so this undo leaves them out. If there was a value, check it in "
                      "Buildium.")
-    return Plan(change["method"], change["path"], change.get("query") or {}, body,
+    return Plan(change["method"], change["path"],
+                change.get("after_query") or change.get("query") or {}, body,
                 not_restorable=missing, notes=notes)
+
+
+def _refuse_if_required(index: SpecIndex, schema: Any, lost: list[str]) -> None:
+    """Not offered, if Buildium is sure to refuse it."""
+    needed = [name for name in lost if index.requires(schema, name)]
+    if needed:
+        raise CannotUndo(f"Buildium requires {', '.join(needed)} to write this, and does not "
+                         "show what it was. The other old values are in the change log, "
+                         "under `before`, to put back by hand.")
+
+
+def hidden_edits(index: SpecIndex, change: dict[str, Any]) -> list[str]:
+    """What an edit set that no reading shows."""
+    resolved = index.resolve_path(change["method"], change["path"])
+    if resolved is None or change.get("before") is None:
+        return []
+    missing: list[str] = []
+    rebuild(index, index.body_schema(resolved[0]), change["before"], missing=missing,
+            shown=_shown(index, change["state_path"]))
+    return [name for name in missing
+            if _dig(change.get("body"), name) not in (_MISSING, None)]
 
 
 def _shown(index: SpecIndex, path: str) -> Any:
@@ -628,19 +742,30 @@ def _keep_unreadable(body: dict[str, Any], sent: Any, missing: list[str]) -> lis
     """
     kept = []
     for name in missing:
-        parts = name.split(".")
-        if "[" in name or " " in name:
-            continue
-        value = _dig(sent, name)
-        if value is _MISSING or value is None:
-            continue
-        node = body
+        parts = [int(p) if p.isdigit() else p for p in re.findall(r"[^.\[\]]+", name)]
+        source, target = sent, body
         for part in parts[:-1]:
-            child = node.get(part)
-            node = node.setdefault(part, {}) if child is None else child
-        node[parts[-1]] = value
-        kept.append(name)
+            # A row stands for the same row only if there are as many of them.
+            if isinstance(source, list) and isinstance(target, list) and (
+                    len(source) != len(target)):
+                break
+            source, target = _child(source, part), _child(target, part, make=True)
+        else:
+            value = _child(source, parts[-1])
+            if value is not None and isinstance(target, dict):
+                target[parts[-1]] = value
+                kept.append(name)
     return kept
+
+
+def _child(node: Any, part: str | int, *, make: bool = False) -> Any:
+    if isinstance(node, list) and isinstance(part, int):
+        return node[part] if part < len(node) else None
+    if isinstance(node, dict) and isinstance(part, str):
+        if make and node.get(part) is None:
+            node[part] = {}
+        return node.get(part)
+    return None
 
 
 def _plan_uncreate(index: SpecIndex, change: dict[str, Any]) -> Plan:
@@ -658,7 +783,11 @@ def _plan_uncreate(index: SpecIndex, change: dict[str, Any]) -> Plan:
                          "Look for it in Buildium.")
     created = change.get("created_path")
     if created:
-        return Plan("DELETE", created)
+        notes = ["Anything added to the record since goes with it."]
+        if "/customfields/definitions/" in created:
+            notes = ["Whatever has been entered in this field since, on any record, goes "
+                     "with it."]
+        return Plan("DELETE", created, notes=notes)
     raise CannotUndo(_no_delete(index, change))
 
 
@@ -691,17 +820,21 @@ def _plan_recreate(index: SpecIndex, change: dict[str, Any]) -> Plan:
     if in_place and not re.search(r"/\d+$", path):
         body = rebuild(index, index.body_schema(in_place[0]), before, missing=missing,
                        shown=shown)
-        return Plan("PUT", path, body=_settle(body, None), not_restorable=missing)
+        return Plan("PUT", path, body=_drop_dead_ids(_settle(body, None), None),
+                    not_restorable=missing)
 
     parent = path.rpartition("/")[0]
     notes = ["It is created again, under a new ID. Anything that pointed to the old one "
              "still does."]
     if parent == "/v1/customfields/definitions":
-        parent = f"/v1/customfields/entityType/{before.get('EntityTypeName')}/definitions"
+        kind = before.get("EntityTypeName")
+        parent = f"/v1/customfields/entityType/{kind}/definitions" if kind else ""
         notes.append("The values records had in this field are gone, and do not come back.")
     schema = _post_schema(index, parent)
     body = rebuild(index, schema, before, missing=missing, shown=shown)
-    return Plan("POST", parent, body=_settle(body, None), not_restorable=missing, notes=notes)
+    _refuse_if_required(index, schema, missing)
+    return Plan("POST", parent, body=_drop_dead_ids(_settle(body, None), None),
+                not_restorable=missing, notes=notes)
 
 
 def _post_schema(index: SpecIndex, path: str) -> Any:
@@ -726,8 +859,12 @@ def _files_dir() -> Path:
 
 def keep_file(record: Any, data: bytes) -> str:
     """Store the bytes of a file about to be deleted. Returns the copy's name."""
-    name = (record or {}).get("PhysicalFileName") or (record or {}).get("Title") or "file"
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(name))[-100:].lstrip(".") or "file"
+    # Its title is the name it was uploaded under. The other is where it is kept.
+    stored = str((record or {}).get("PhysicalFileName") or "")
+    name = str((record or {}).get("Title") or "") or stored
+    if not Path(name).suffix:
+        name += Path(stored).suffix
+    safe = re.sub(r"[^\w. -]", "_", name)[-100:].lstrip(". ") or "file"
     target = _files_dir() / f"{secrets.token_hex(6)}-{safe}"
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as fh:

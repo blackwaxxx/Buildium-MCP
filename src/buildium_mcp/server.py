@@ -500,7 +500,26 @@ async def _read_state(rt: Runtime, path: str, query: dict[str, Any]) -> Any:
         raise
     if isinstance(resp.data, str):
         raise rt.client.not_json(path, resp.status)
+    if isinstance(resp.data, dict) and path.endswith("/meterreadings/summary"):
+        return changes.readings_of(resp.data, query.get("readingdate"))
+    if isinstance(resp.data, dict) and re.search(r"/inventoryasset/\d+$", path):
+        return await _with_owner(rt, resp.data)
     return resp.data
+
+
+async def _with_owner(rt: Runtime, asset: dict[str, Any]) -> dict[str, Any]:
+    """An asset, with whose it is as a request says it. A reading has only the
+    property's ID, which does not say whether that is a rental's."""
+    if asset.get("EntityId") or not asset.get("PropertyId"):
+        return asset
+    try:
+        await rt.client.request("GET", f"/v1/rentals/{asset['PropertyId']}")
+        kind = "Rental"
+    except BuildiumError as exc:
+        if exc.status != 404:
+            return asset
+        kind = "Association"
+    return {**asset, "EntityType": kind, "EntityId": asset["PropertyId"]}
 
 
 async def _keep_file(rt: Runtime, path: str, record: Any) -> str | None:
@@ -550,7 +569,9 @@ async def _write(
             if before is None and not changes.may_be_absent(method, path):
                 raise BuildiumError(f"GET {state} found nothing.", status=404)
             if expected is not None:
-                _refuse_if_changed(expected, before)
+                _refuse_if_changed(changes.edited_differences(
+                    rt.index, {"method": method, "path": path, "state_path": state},
+                    expected, before))
             if method == "DELETE" and changes.is_stored_file(path):
                 entry["saved_file"] = await _keep_file(rt, path, before)
         except (BuildiumError, OSError) as exc:
@@ -581,13 +602,16 @@ async def _write(
     # a create this is the only place the new ID exists.
     _remember(rt, method, path, body, reply)
     outcome = _outcome(rt, method, path, body, reply)
+    after_query = changes.state_query(method, path, {}, body)
+    if after_query and after_query != state_query:  # readings moved to another day
+        outcome["after_query"] = after_query
     problem = log.finish(change_id, outcome)
     look = outcome.get("created_path") or (state if method != "DELETE" else None)
     if look and rt.index.resolve_path("GET", look):
         # Read back, not taken from the reply: an undo compares the record with
         # this, and the two must have been read the same way.
         try:
-            seen = {"after": await _read_state(rt, look, state_query)}
+            seen = {"after": await _read_state(rt, look, after_query or state_query)}
         except BuildiumError as exc:
             seen = {"after_error": str(exc)}
         problem = log.finish(change_id, seen) or problem
@@ -629,8 +653,7 @@ def _outcome(rt: Runtime, method: str, path: str, body: Any, reply: Any) -> dict
     return out
 
 
-def _refuse_if_changed(expected: Any, now: Any) -> None:
-    later = changes.differences(expected, now)
+def _refuse_if_changed(later: list[tuple[str, Any, Any]]) -> None:
     if later:
         fields = ", ".join(f for f, _a, _b in later[:8])
         raise CannotUndo(
@@ -692,7 +715,7 @@ def list_changes(
             change["saved_file"] = str(paths.deleted_files_dir() / change["saved_file"])
         return {"ok": True, "change": {
             **changes.presentable(change), **_undo_outlook(rt, change),
-            "changed": _listed(changed, "before", "after")}}
+            "changed": _listed(change, changed, "before", "after")}}
     recorded, unreadable = rt.changes.read()
     rows = [{"id": c["id"], "when": c["ts"], "account": c["host"],
              "what": f"{c['method']} {c['path']}",
@@ -706,11 +729,16 @@ def list_changes(
     return out
 
 
-def _listed(found: list[tuple[str, Any, Any]], first: str, second: str) -> list[dict[str, Any]]:
-    """Differences, for a result."""
-    return [{"field": f, first: changes.presentable(a, re.split(r"[.\[\]]+", f)[-1]),
-             second: changes.presentable(b, re.split(r"[.\[\]]+", f)[-1])}
-            for f, a, b in found]
+def _listed(change: dict[str, Any], found: list[tuple[str, Any, Any]], first: str,
+            second: str) -> list[dict[str, Any]]:
+    """Differences in what `change` was made to, for a result."""
+    bank = "/bankaccounts" in change["path"]
+    out = []
+    for name, a, b in found:
+        leaf = re.split(r"[.\[\]]+", name)[-1]
+        out.append({"field": name, first: changes.presentable(a, leaf, bank),
+                    second: changes.presentable(b, leaf, bank)})
+    return out
 
 
 @mcp.tool(name="buildium_undo_change", annotations=WRITE_CAPABLE)
@@ -745,14 +773,18 @@ async def undo_change(
         return _err(exc)
 
 
+def _undone(change: dict[str, Any]) -> str:
+    return (f"This change was already undone, by {change['undone_by']}. Undo that one to bring "
+            "it back.")
+
+
 async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
     change = rt.changes.get(change_id)
     elsewhere = _wrong_account(rt, change)
     if elsewhere:
         raise CannotUndo(elsewhere)
-    if change.get("undone_by"):
-        raise CannotUndo(f"This change was already undone, by {change['undone_by']}. Undo that "
-                         "one to bring it back.")
+    if change.get("undone_by") and not change.get("state_path"):
+        raise CannotUndo(_undone(change))
     if change["method"] == "DELETE" and change.get("undo_unanswered"):
         raise CannotUndo(f"An earlier undo, {change['undo_unanswered']}, never got an answer, so "
                          "the record may be back under a new ID. Look for it in Buildium first.")
@@ -779,7 +811,10 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
     out: dict[str, Any] = {"ok": True, "applied": False,
                            "undoes": f"{change['method']} {change['path']}"}
     if edit:
-        out["restores"] = _listed(changes.differences(now, before), "now", "restored_to")
+        lost = plan.not_restorable
+        out["restores"] = _listed(
+            change, [d for d in changes.edited_differences(rt.index, change, now, before)
+             if d[0] not in lost], "now", "restored_to")
     notes += plan.notes
     if notes:
         out["notes"] = notes
@@ -793,15 +828,22 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
 
     reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
                                upload=upload, undoes=change_id, expected=now)
+    done = rt.changes.get(made["id"])
+    if done["result"] != changes.DONE:
+        return {**_err(rt.client.not_json(plan.path, reply.status, plan.method)),
+                "change": {"id": made["id"], "result": done["result"]}}
     out.update(applied=True, change=made)
     if isinstance(reply, Response) and plan.method == "POST" and isinstance(reply.data, dict):
         out["new_id"] = reply.data.get("Id")
     if edit:
-        after = rt.changes.get(made["id"]).get("after")
-        left = changes.differences(after, before)
+        if "after_error" in done:
+            out.setdefault("notes", []).append(
+                "Buildium accepted this, but the record could not be read afterwards to check it.")
+            return out
+        left = changes.edited_differences(rt.index, change, done.get("after"), before)
         out["matches_original"] = not left
         if left:
-            out["still_different"] = _listed(left, "now", "original")
+            out["still_different"] = _listed(change, left, "now", "original")
     return out
 
 
@@ -812,18 +854,28 @@ async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list
     look = change.get("state_path") or change.get("created_path")
     if not look or not rt.index.resolve_path("GET", look):
         return None, []
-    now = await _read_state(rt, look, change.get("state_query") or {})
+    now = await _read_state(
+        rt, look, change.get("after_query") or change.get("state_query") or {})
     before, after = change.get("before"), change.get("after")
     done = change["result"] == changes.DONE
 
     if method == "DELETE":
         if now is not None:
-            raise CannotUndo("The record is there, so the delete never took effect or has "
+            raise CannotUndo(_undone(change) if change.get("undone_by") else
+                             "The record is there, so the delete never took effect or has "
                              "been reversed already.")
         return None, []
     if now is None and (after is not None or before is not None):
         raise CannotUndo("The record is no longer there.")
-    if change.get("state_path") and not changes.differences(before, now):
+    if change.get("undone_by") and ("after" not in change or changes.edited_differences(
+            rt.index, change, after, now)):
+        raise CannotUndo(_undone(change))  # else Buildium took the undo and ignored it
+    if change.get("state_path") and not changes.edited_differences(
+            rt.index, change, before, now):
+        hidden = changes.hidden_edits(rt.index, change)
+        if hidden and done:
+            raise CannotUndo(f"The edit changed only {', '.join(hidden)}, which Buildium does "
+                             "not show, so what was there before is not known.")
         raise CannotUndo("The record is as it was before this change, so the change never took "
                          "effect or has been reversed already.")
     if path.endswith("activationrequest"):
@@ -831,7 +883,8 @@ async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list
     if not done or "after" not in change:
         return now, ["What this change left behind was not recorded, so it cannot be told "
                      "apart from later edits. Check what is listed under `restores`."]
-    _refuse_if_changed(after, now)
+    _refuse_if_changed(changes.edited_differences(rt.index, change, after, now)
+                       if change.get("state_path") else changes.differences(after, now))
     return now, []
 
 

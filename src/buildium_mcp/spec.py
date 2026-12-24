@@ -474,6 +474,33 @@ class SpecIndex:
                 return found
         return None
 
+    def values(self, schema: Any) -> list[Any]:
+        """The values a schema node lists, if it does."""
+        node = self._follow(schema) if isinstance(schema, dict) else {}
+        for part in (node, *(node.get("allOf") or [])):
+            found = self._follow(part).get("enum")
+            if found:
+                return found
+        return []
+
+    def requires(self, schema: Any, field: str) -> bool:
+        """Whether a body must have this field, given as 'Lines[0].Amount'."""
+        required = False
+        for part in re.findall(r"[^.\[\]]+", field):
+            properties, items, _open = self.shape(schema)
+            if part.isdigit():
+                schema, required = items, False
+                continue
+            names, pending = set(), [schema]
+            while pending:
+                node = pending.pop()
+                node = self._follow(node) if isinstance(node, dict) else {}
+                names.update(node.get("required") or [])
+                pending.extend(node.get("allOf") or [])
+            required = part in names
+            schema = properties.get(part)
+        return required
+
     def shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
         """(properties, item schema, whether undescribed keys are expected)."""
         properties: dict[str, Any] = {}
