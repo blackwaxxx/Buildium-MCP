@@ -13,8 +13,8 @@
   endpoint does not declare is refused there, which also stops a key spelled
   `Tenants[0]` or `firstname` from passing for a name. A name given as a number
   or as "" is refused rather than skipped, a record with a name of its own must
-  carry the prefix there, and an update may not rename a record out of the
-  prefix.
+  carry the prefix there. An update, on the sandbox too, may not rename a record
+  out of the prefix, and a `PUT` that leaves the name out is refused.
 - `fixtures` mode sends nothing to real people from a live account. Emails and
   announcements are refused, and so is any body with a switch that would do it
   (`SendWelcomeEmail`, `SendEmailReceipt`, `ShareWithRentalOwners` and the like)
@@ -31,8 +31,8 @@
   from the log and from every error message. A partly configured server no longer shows
   the ends of the secret, nor a password written into `BUILDIUM_BASE_URL`, and a
   storage error reports its code rather than text that quotes the access key.
-- The credentialed HTTP client refuses any request that is not to Buildium over
-  https in every mode, and one that sets httpx's `target` extension.
+- The credentialed HTTP client refuses any request that is not to the configured
+  Buildium host over https in every mode, and one that sets httpx's `target` extension.
 - `BUILDIUM_BASE_URL` must be https. An `http://` address was accepted in the
   modes that allow writes, and sent the client secret unencrypted.
 - A file download no longer follows a redirect to a plain-http address, and a

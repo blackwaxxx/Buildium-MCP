@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -149,6 +150,22 @@ async def test_our_own_record_cannot_be_renamed_out_of_sight(start):
     assert result["ok"] is False and len(sent) == 1
 
 
+@pytest.mark.parametrize("body", [
+    {"FirstName": None, "IsCompany": True, "CompanyName": "Real", "CategoryId": 1},
+    {"CompanyName": "Real", "CategoryId": 1}, {"FirstName ": "Real"},
+    {"FirstName": f"{P}x", "Colour": "red"},
+])
+async def test_an_update_cannot_leave_our_record_without_its_name(start, body):
+    """PUT replaces the record, so a name left out is a name removed."""
+    sent = start()
+    await server.call_endpoint("POST", "/v1/vendors", body={"FirstName": f"{P}x"})
+    result = await server.call_endpoint("PUT", "/v1/vendors/9", body=body)
+    assert result["ok"] is False and len(sent) == 1
+    result = await server.call_endpoint(
+        "PUT", "/v1/vendors/9", body={"FirstName": f"{P}y", "CategoryId": 1})
+    assert result["ok"] is True, result
+
+
 # -- the write mode is fixed when the server starts --------------------------------------
 
 
@@ -291,10 +308,25 @@ async def test_an_error_reply_that_echoes_a_credential_is_scrubbed(start, reply)
     assert result["ok"] is False and "SECRETVALUE1" not in result["error"]
 
 
-def test_a_password_in_the_base_url_is_not_repeated(monkeypatch):
+async def test_a_credential_is_found_in_the_log_however_it_is_escaped(start):
+    def fail(request):
+        raise httpx.ConnectError('bad header SEC"RET\\VALUE', request=request)
+
+    start(production=False, reply=fail, BUILDIUM_CLIENT_SECRET='SEC"RET\\VALUE')
+    await server.get_endpoint("/v1/rentals")
+    log = (Path(os.environ["BUILDIUM_STATE_DIR"]) / "run.log").read_text()
+    assert "RET" not in log and "<redacted>" in log
+
+
+@pytest.mark.parametrize("url", [
+    "https://me:hunter2@api.buildium.com", "https://me:hun/hunter2@api.buildium.com",
+    "me:hunter2@api.buildium.com", "https:/me:hunter2@api.buildium.com",
+    "https:\\\\me:hunter2@api.buildium.com",
+])
+def test_a_password_in_the_base_url_is_not_repeated(monkeypatch, url):
     monkeypatch.setenv("BUILDIUM_CLIENT_ID", "x")
     monkeypatch.setenv("BUILDIUM_CLIENT_SECRET", "y")
-    monkeypatch.setenv("BUILDIUM_BASE_URL", "https://me:hunter2@api.buildium.com")
+    monkeypatch.setenv("BUILDIUM_BASE_URL", url)
     runtime.reset()
     from buildium_mcp.banner import render_banner
 
@@ -346,10 +378,24 @@ async def test_the_credentialed_client_leaves_buildium_in_no_mode(tmp_path, url)
         await client.aclose()
 
 
+@pytest.mark.parametrize("mode, base, other", [
+    (cfg.DeploymentMode.SANDBOX, "apisandbox.buildium.com", "api.buildium.com"),
+    (cfg.DeploymentMode.PRODUCTION_READONLY, "apisandbox.buildium.com", "api.buildium.com"),
+    (cfg.DeploymentMode.PRODUCTION_WRITE, "api.buildium.com", "apisandbox.buildium.com"),
+])
+async def test_the_client_talks_only_to_the_host_it_was_given(tmp_path, mode, base, other):
+    client = BuildiumClient(dataclasses.replace(
+        _config(tmp_path, mode), base_url=f"https://{base}"))
+    with pytest.raises(ReadOnlyViolation):
+        await client._client.get(f"https://{other}/v1/leases")
+    await client.aclose()
+
+
 # -- odd replies and arguments are results, not exceptions -------------------------------
 
 
 @pytest.mark.parametrize("raw", [
+    b'{"Id": 9, "Amount": 1e999}', b'{"Id": 9, "Amount": [-1e999, 1.5]}',
     b'{"Id": 9, "Note": "\\ud800"}', b'{"Id": 9, "Amount": NaN}', b'{"Id": 9, "Amount": Infinity}',
 ])
 async def test_a_create_with_an_odd_reply_still_reports_success(start, raw):
@@ -417,6 +463,30 @@ async def test_a_download_folder_that_is_a_file_says_so_before_a_request(
     sent = start(production=False)
     result = await server.download_file(5)
     assert result["ok"] is False and "dl" in result["error"] and sent == []
+
+
+async def test_a_save_location_under_a_file_or_a_locked_folder_costs_no_request(
+        start, monkeypatch, tmp_path):
+    root = tmp_path / "dl"
+    (root / "locked").mkdir(parents=True)
+    (root / "f").write_text("")
+    (root / "locked").chmod(0o500)
+    monkeypatch.setenv("BUILDIUM_DOWNLOAD_DIR", str(root))
+    sent = start(production=False)
+    try:
+        for save_to in ("f/x", "f/g/x", *(["locked/x"] if os.geteuid() else [])):
+            result = await server.download_file(5, save_to=save_to)
+            assert result["ok"] is False and sent == [], save_to
+            assert "overwrite" not in result["error"]
+    finally:
+        (root / "locked").chmod(0o700)
+
+
+async def test_a_refused_parameter_on_a_write_does_not_talk_of_results(start):
+    start(production=False)
+    result = await server.call_endpoint(
+        "POST", "/v1/vendors/categories", query={"foo": 1}, body={"Name": f"{P}x"})
+    assert result["ok"] is False and "results" not in result["error"]
 
 
 # -- the spec-derived rules ---------------------------------------------------------------

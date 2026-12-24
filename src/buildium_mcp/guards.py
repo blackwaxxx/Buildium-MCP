@@ -332,13 +332,7 @@ def check_write(
                         "existing records."
                     )
 
-        if unknown_field is not None and not tracker.config.is_sandbox:
-            raise GuardViolation(
-                f"POST {path} refused in 'fixtures' mode: {unknown_field} is not a "
-                "field of this endpoint, so what Buildium would do with it is "
-                "unknown. buildium_describe_endpoint lists the fields; names are "
-                "case-sensitive here."
-            )
+        _require_known_fields(method, path, unknown_field, tracker)
 
         # Every label on the payload, not just the top-level one: creating a
         # lease creates its tenants, and an unprefixed tenant is exactly the
@@ -391,8 +385,32 @@ def check_write(
         )
 
     # Ours, and to stay findable as ours.
-    if method != "DELETE":
-        _require_prefix(method, path, _collect_names(body)[0], prefix)
+    if method == "DELETE":
+        return
+    _require_known_fields(method, path, unknown_field, tracker)
+    names, _truncated = _collect_names(body)
+    _require_prefix(method, path, names, prefix)
+    # A PUT replaces the record: a name left out is a name removed.
+    own = {where for where in declared_names or () if "." not in where}
+    if (method == "PUT" and own and not tracker.config.is_sandbox
+            and not any(where.lower() in own for where, _name in names)):
+        raise GuardViolation(
+            f"PUT {path} refused in 'fixtures' mode: it replaces the record, and has "
+            f"no name, so the record would lose its {prefix!r} prefix. Include the "
+            "name."
+        )
+
+
+def _require_known_fields(
+    method: str, path: str, unknown_field: str | None, tracker: FixtureTracker
+) -> None:
+    if unknown_field is not None and not tracker.config.is_sandbox:
+        raise GuardViolation(
+            f"{method} {path} refused in 'fixtures' mode: {unknown_field} is not a "
+            "field of this endpoint, so what Buildium would do with it is unknown. "
+            "buildium_describe_endpoint lists the fields; names are case-sensitive "
+            "here."
+        )
 
 
 def _require_prefix(

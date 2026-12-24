@@ -334,9 +334,10 @@ class SpecIndex:
             name = names.get(str(given).lower())
             if name is None:
                 valid = ", ".join(sorted(ep.query_params)) or "none"
+                ignores = ("ignores one it does not know and returns unfiltered results"
+                           if ep.method == "get" else "ignores one it does not know")
                 return {}, (f"{given!r} is not a query parameter of {ep.key}. Buildium "
-                            "ignores one it does not know and returns unfiltered "
-                            f"results. Parameters: {valid}.")
+                            f"{ignores}. Parameters: {valid}.")
             if name in clean:
                 return {}, f"{name!r} is given more than once, in different cases."
             is_list = isinstance(value, (list, tuple))

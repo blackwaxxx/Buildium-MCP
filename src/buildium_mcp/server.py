@@ -68,7 +68,7 @@ def _tool_failed(name: str, exc: Exception) -> dict[str, Any]:
     The text loses its URLs, because a signed one is a credential for the file
     behind it, and the API credentials.
     """
-    text = re.sub(r"https?://\S+", "<url>", str(exc))
+    text = re.sub(r"(?i)https?://\S+", "<url>", str(exc))
     try:
         text = get_runtime().client.scrub(text)
     except StartupError:
@@ -671,12 +671,12 @@ async def download_file(
     try:
         target = _download_target(save_to, _default_download_name(file_id, ""))
         taken = target.exists()
-        if not taken:
-            os.stat(target.parent)
+        # Folders below the download folder are made when writing.
+        folder = next(p for p in target.parents if p.exists())
+        if not folder.is_dir() or not os.access(folder, os.W_OK):
+            raise NotADirectoryError(f"{folder} is not a folder this server can write to")
     except _DownloadRefused as exc:
         return {"ok": False, "error": str(exc)}
-    except FileNotFoundError:
-        taken = False   # a folder inside the download folder, made when writing
     except (OSError, RuntimeError, ValueError) as exc:
         return {"ok": False, "error": f"Cannot save to {save_to or paths.download_dir()}: "
                                       f"{exc}"}

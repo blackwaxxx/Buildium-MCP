@@ -22,8 +22,6 @@ import httpx
 
 from . import __version__, paths
 from .config import (
-    PRODUCTION_HOSTS,
-    SANDBOX_HOSTS,
     Config,
     DeploymentMode,
     is_download_request_path,
@@ -92,14 +90,8 @@ class ReadOnlyTransportGuard(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         method = request.method.strip().upper()
-        host = (request.url.host or "").lower()
         path = _wire_path(request)
-        _refuse_elsewhere(request)
-        if host not in self._allowed_hosts:
-            raise ReadOnlyViolation(
-                f"{method} {path} blocked: {request.url.scheme}://{host} is not "
-                "an approved Buildium host over https. No request was sent."
-            )
+        _refuse_elsewhere(request, self._allowed_hosts)
         if not request_permitted(self._mode, method, path):
             hint = (
                 " Buildium issues file downloads as a POST; set "
@@ -170,20 +162,20 @@ class Scan:
         return self.stopped is None and not self.changed
 
 
-def _refuse_elsewhere(request: httpx.Request) -> None:
-    """Raise unless this request goes to Buildium over https.
+def _refuse_elsewhere(request: httpx.Request, allowed: frozenset[str]) -> None:
+    """Raise unless this request goes to the configured Buildium host over https.
 
     An *absolute* URL handed to httpx retargets the request away from base_url,
     and extensions["target"] replaces the path on the wire, while the client's
     default headers carry the API credentials to wherever that is.
     """
     host = (request.url.host or "").lower()
-    if (request.url.scheme != "https" or host not in SANDBOX_HOSTS | PRODUCTION_HOSTS
+    if (request.url.scheme != "https" or host not in allowed
             or "target" in request.extensions):
         raise ReadOnlyViolation(
-            f"{request.method} blocked: {request.url.scheme}://{host} is not an "
-            "approved Buildium host over https, or the request names another target. "
-            "No request was sent."
+            f"{request.method} blocked: {request.url.scheme}://{host} is not an approved "
+            f"destination. This server talks only to https://{' or '.join(sorted(allowed))}, "
+            "and only to the path in the URL. No request was sent."
         )
 
 
@@ -195,7 +187,7 @@ class BuildiumClient:
             transport = ReadOnlyTransportGuard(
                 httpx.AsyncHTTPTransport(),
                 mode=config.mode,
-                allowed_hosts=SANDBOX_HOSTS | PRODUCTION_HOSTS,
+                allowed_hosts=frozenset({config.host}),
             )
         self._client = httpx.AsyncClient(
             transport=transport,
@@ -215,9 +207,8 @@ class BuildiumClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    @staticmethod
-    async def _stay_on_buildium(request: httpx.Request) -> None:
-        _refuse_elsewhere(request)
+    async def _stay_on_buildium(self, request: httpx.Request) -> None:
+        _refuse_elsewhere(request, frozenset({self.config.host}))
 
     @staticmethod
     def not_json(path: str, status: int) -> BuildiumError:
@@ -230,7 +221,9 @@ class BuildiumClient:
         An httpx error can quote the header it choked on."""
         for value in (self.config.client_secret, self.config.client_id):
             if len(value) >= 8:  # shorter is a test value, and matches everything
-                text = text.replace(value, "<redacted>")
+                # As it is, and as JSON writes it.
+                for form in (value, json.dumps(value)[1:-1]):
+                    text = text.replace(form, "<redacted>")
         return text
 
     # -- audit -------------------------------------------------------------
@@ -663,6 +656,12 @@ class BuildiumClient:
         return BuildiumError(f"{base}. {detail}", status=status, payload=data)
 
 
+def _finite(text: str) -> float | None:
+    """1e999 is valid JSON and overflows to infinity, which is not."""
+    value = float(text)
+    return value if math.isfinite(value) else None
+
+
 def _parse(resp: httpx.Response) -> Any:
     """The body as JSON that can be passed on, else as text.
 
@@ -673,7 +672,8 @@ def _parse(resp: httpx.Response) -> Any:
     if not resp.content:
         return None
     try:
-        data = json.loads(resp.content, parse_constant=lambda _name: None)
+        data = json.loads(resp.content, parse_constant=lambda _name: None,
+                          parse_float=_finite)
         if b"\\ud" in resp.content.lower():
             text = json.dumps(data, ensure_ascii=False)
             data = json.loads(text.encode("utf-8", "replace"))

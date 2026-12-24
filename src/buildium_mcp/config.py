@@ -300,8 +300,12 @@ def parse_deployment_mode(raw: str | None) -> tuple[DeploymentMode, str]:
 
 
 def without_userinfo(url: str) -> str:
-    """A URL as it may be shown: a password in it is still a password."""
-    return re.sub(r"//[^/]*@", "//", url)
+    """A URL as it may be shown: a password in it is still a password.
+
+    Everything up to the last @ goes, since a URL mistyped enough to be refused
+    need not have its password where one belongs.
+    """
+    return url if "@" not in url else "https://" + url.rpartition("@")[2]
 
 
 def write_mode() -> str:
