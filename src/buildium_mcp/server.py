@@ -23,11 +23,12 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from . import __version__, paths
+from . import __version__, changes, paths
 from .banner import configure_logging, emit_banner
-from .client import BuildiumError, Scan
+from .changes import CannotUndo, NotRecorded
+from .client import BuildiumError, Response, Scan
 from .config import is_download_request_path, is_upload_request_path
-from .guards import GuardViolation, check_write
+from .guards import GuardViolation, check_write, extract_name
 from .hints import query_note
 from .runtime import (
     Runtime,
@@ -75,7 +76,7 @@ def _tool_failed(name: str, exc: Exception) -> dict[str, Any]:
     except StartupError:
         pass
     advice = (" If this was a write, check whether it happened before trying it again."
-              if name in ("call_endpoint", "upload_file") else "")
+              if name in ("call_endpoint", "upload_file", "undo_change") else "")
     return {"ok": False, "error": f"The tool failed: {text}.{advice}",
             "type": type(exc).__name__}
 
@@ -181,12 +182,15 @@ def _lease_statuses(value: str | None) -> list[str]:
 def _err(exc: Exception) -> dict[str, Any]:
     """Return errors as data. Raising gives the model a stack trace; this gives
     it something it can act on."""
-    return {
+    out = {
         "ok": False,
         "error": str(exc),
         "type": type(exc).__name__,
         "status": getattr(exc, "status", None),
     }
+    if getattr(exc, "change_id", None):
+        out["change"] = {"id": exc.change_id, "result": changes.UNKNOWN}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +344,10 @@ async def call_endpoint(
     an existing record, such as a lease renewal. Also refused off the sandbox:
     fields the endpoint does not declare, and anything that would message real
     people.
+
+    Every write is recorded with what it replaced. `change` in the result has
+    its ID, and says whether buildium_undo_change can reverse it. Most creates
+    cannot be: Buildium's API has no delete for them.
     """
     return await _call(get_runtime(), method, path, query, body, fields,
                        confirm=confirm, all_pages=all_pages, count_only=count_only)
@@ -419,22 +427,21 @@ async def _send(
             out["total_count"] = scan.total
         return _with_data(out, scan.records, fields)
 
+    change = None
     try:
-        resp = await rt.client.request(method, request_path, query=query, body=body)
-    except BuildiumError as exc:
+        if method == "GET" or is_download_request_path(request_path):
+            resp = await rt.client.request(method, request_path, query=query, body=body)
+        else:
+            async with rt.changes.lock:
+                resp, change = await _write(rt, method, request_path, query, body)
+    except (BuildiumError, NotRecorded) as exc:
         return _err(exc)
-
-    # Remember anything we created so updates/deletes on it are permitted later.
-    # Some creates, a lease charge among them, are answered with a list.
-    if method == "POST":
-        for made in resp.data if isinstance(resp.data, list) else [resp.data]:
-            if isinstance(made, dict):
-                rt.tracker.record(request_path, made.get("Id"), body)
 
     # A web page is no answer to anything. Other text is not one to a read; to a
     # write it is a reply that could not be parsed, and the write happened.
     if isinstance(resp.data, str) and (method == "GET" or resp.data.lstrip().startswith("<")):
-        return _err(rt.client.not_json(request_path, resp.status, method))
+        return {**_err(rt.client.not_json(request_path, resp.status, method)),
+                **({"change": change} if change else {})}
 
     # A list is one page of a collection. Say so, or 50 of 240 leases reads as
     # all of them.
@@ -447,7 +454,10 @@ async def _send(
             page = _list_result(resp.data, everything, 0, fields, total=everything)
         return {"ok": True, "status": resp.status, **page}
 
-    return _with_data({"ok": True, "status": resp.status}, resp.data, fields)
+    out = {"ok": True, "status": resp.status}
+    if change:
+        out["change"] = change
+    return _with_data(out, resp.data, fields)
 
 
 # What Buildium returns when a request names no limit.
@@ -464,6 +474,333 @@ def created_fixtures() -> dict[str, Any]:
     rt = get_runtime()
     log = rt.config.artifact_log
     return {"ok": True, "created": rt.tracker.summary(), "log": str(log) if log else None}
+
+
+# ---------------------------------------------------------------------------
+# Changes — what each write replaced, and putting it back
+# ---------------------------------------------------------------------------
+
+
+async def _read_state(rt: Runtime, path: str, query: dict[str, Any]) -> Any:
+    """A record as it is now, or None if there is none."""
+    try:
+        resp = await rt.client.request("GET", path, query=query)
+    except BuildiumError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if isinstance(resp.data, str):
+        raise rt.client.not_json(path, resp.status)
+    return resp.data
+
+
+async def _keep_file(rt: Runtime, path: str, record: Any) -> str | None:
+    """Copy a file that is about to be deleted. None if it is only a link."""
+    if isinstance(record, dict) and record.get("Provider") not in (None, "File", "Buildium"):
+        return None
+    for ending in ("downloadrequest", "downloadrequests"):
+        request = f"{path}/{ending}"
+        if rt.index.resolve_path("POST", request):
+            data, _type = await rt.client.download_file(request)
+            return changes.keep_file(paths.deleted_files_dir(), record, data)
+    return None
+
+
+async def _write(
+    rt: Runtime, method: str, path: str, query: dict[str, Any], body: Any, *,
+    upload: tuple[bytes, str] | None = None, undoes: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Send one write, recorded on both sides. The caller holds rt.changes.lock.
+
+    Returns the reply and what to say about the change. `upload` is a file's
+    bytes and name; then `body` is its metadata, and the reply a dict.
+    """
+    async def send() -> Any:
+        if upload is not None:
+            return await rt.client.upload_file(path, body, *upload)
+        return await rt.client.request(method, path, query=query, body=body)
+
+    log = rt.changes
+    log.ensure_usable()
+    if log.off:
+        reply = await send()
+        _remember(rt, method, path, body, reply)
+        return reply, {"undo": "not recorded, because BUILDIUM_CHANGE_LOG is off"}
+
+    entry: dict[str, Any] = {"method": method, "path": path, "query": query, "body": body}
+    if undoes:
+        entry["undoes"] = undoes
+    state = changes.state_path(rt.index, method, path)
+    state_query = changes.state_query(method, path, query, body)
+    if state:
+        try:
+            before = await _read_state(rt, state, state_query)
+            if method == "DELETE" and before is not None and changes.is_stored_file(path):
+                entry["saved_file"] = await _keep_file(rt, path, before)
+        except (BuildiumError, OSError) as exc:
+            raise NotRecorded(
+                f"Not sent: what {method} {path} would replace could not be read or kept "
+                f"first, so it could not be undone. {exc} Try again, or set "
+                "BUILDIUM_CHANGE_LOG=off to make changes without a record.") from exc
+        entry.update(state_path=state, state_query=state_query, before=before)
+
+    change_id = log.begin(entry)
+    try:
+        reply = await send()
+    except BuildiumError as exc:
+        result = changes.UNKNOWN if exc.uncertain else changes.FAILED
+        log.finish(change_id, {"result": result, "status": exc.status, "error": str(exc)})
+        if exc.uncertain:
+            exc.change_id = change_id
+        raise
+    except BaseException:  # cancelled, say, with the request already out
+        log.finish(change_id, {"result": changes.UNKNOWN})
+        raise
+
+    _remember(rt, method, path, body, reply)
+    outcome = await _outcome(rt, method, path, body, reply, state, state_query)
+    problem = log.finish(change_id, outcome)
+    change = {"id": change_id, **entry, **outcome}
+    return reply, {"id": change_id, **_undo_outlook(rt, change),
+                   **({"warning": problem} if problem else {})}
+
+
+def _remember(rt: Runtime, method: str, path: str, body: Any, reply: Any) -> None:
+    """Note anything created, so updates and deletes on it are permitted later.
+    Some creates, a lease charge among them, are answered with a list."""
+    if method != "POST" or not isinstance(reply, Response):
+        return
+    for made in reply.data if isinstance(reply.data, list) else [reply.data]:
+        if isinstance(made, dict):
+            rt.tracker.record(path, made.get("Id"), body)
+
+
+async def _outcome(
+    rt: Runtime, method: str, path: str, body: Any, reply: Any, state: str | None,
+    state_query: dict[str, Any],
+) -> dict[str, Any]:
+    """What to record about a write that was answered."""
+    if not isinstance(reply, Response):
+        return {"result": changes.DONE, "status": reply.get("storage_status"),
+                "physical_file_name": reply.get("physical_file_name")}
+    data = reply.data
+    out: dict[str, Any] = {"result": changes.DONE, "status": reply.status}
+    if isinstance(data, str) and data.lstrip().startswith("<"):
+        out["result"] = changes.UNKNOWN
+    if isinstance(data, dict) and data.get("PhysicalFileName") and path.endswith("/uploads"):
+        out["physical_file_name"] = data["PhysicalFileName"]
+    look = state
+    if method == "POST" and state is None:
+        out["after"] = data
+        created = changes.created_path(rt.index, path, body, data)
+        if created:
+            out["created_path"] = created
+            look = created if rt.index.resolve_path("GET", created) else None
+    if method != "DELETE" and look:
+        # Read back, not taken from the reply: an undo compares the record with
+        # this, and the two must have been read the same way.
+        try:
+            out["after"] = await _read_state(rt, look, state_query)
+        except BuildiumError as exc:
+            out.pop("after", None)
+            out["after_error"] = str(exc)
+    return out
+
+
+def _undo_outlook(rt: Runtime, change: dict[str, Any]) -> dict[str, Any]:
+    """Whether a change can be undone, for the result of making it."""
+    if change.get("undone_by"):
+        return {"undo": f"already undone, by {change['undone_by']}"}
+    try:
+        plan = changes.plan_undo(rt.index, change)
+    except CannotUndo as exc:
+        return {"undo": f"not available: {exc}"}
+    out: dict[str, Any] = {"undo": "available"}
+    if plan.not_restorable:
+        out["not_restorable"] = plan.not_restorable
+    return out
+
+
+@mcp.tool(name="buildium_list_changes", annotations=LOCAL_ONLY)
+@_guarded
+def list_changes(
+    change_id: Annotated[str | None, Field(description="One change, with the record before and after it. Omit for the list.")] = None,
+    limit: Annotated[int, Field(ge=1, le=500, description="Most changes to list.")] = 20,
+) -> dict[str, Any]:
+    """List the changes this server has made in Buildium, newest first: what was
+    sent, whether it worked, and whether it can be undone.
+
+    Covers earlier sessions too. A result of "unknown" means Buildium never
+    answered properly, so the change may or may not have happened. Reads only
+    the log on this machine; edits made in Buildium itself are not in it.
+    """
+    rt = get_runtime()
+    if rt.changes.off:
+        return _err(InvalidArgument("BUILDIUM_CHANGE_LOG is off, so changes are not recorded."))
+    if change_id:
+        try:
+            change = rt.changes.get(change_id)
+        except CannotUndo as exc:
+            return _err(exc)
+        changed = changes.differences(change.get("before"), change.get("after"))
+        return {"ok": True, "change": {
+            **change, **_undo_outlook(rt, change),
+            "changed": [{"field": f, "before": a, "after": b} for f, a, b in changed]}}
+    recorded, unreadable = rt.changes.read()
+    rows = [{"id": c["id"], "when": c["ts"], "account": c["host"],
+             "what": f"{c['method']} {c['path']}",
+             "name": extract_name(c.get("before")) or extract_name(c.get("body")),
+             "result": c["result"], **_undo_outlook(rt, c),
+             **{k: c[k] for k in ("undoes", "undone_by") if c.get(k)}}
+            for c in reversed(recorded[-limit:])]
+    out = {"ok": True, "total": len(recorded), "changes": rows, "log": str(rt.changes.path)}
+    if unreadable:
+        out["unreadable_lines"] = unreadable
+    return out
+
+
+@mcp.tool(name="buildium_undo_change", annotations=WRITE_CAPABLE)
+@_guarded
+async def undo_change(
+    change_id: Annotated[str, Field(description="The change's ID, from buildium_list_changes or the `change` in a write's result.")],
+    confirm: Annotated[bool, Field(description="False shows what undoing would do and sends nothing. True does it.")] = False,
+) -> dict[str, Any]:
+    """Undo one change this server made, by putting back what it replaced.
+
+    Call it without confirm first and show the user what it would restore. An
+    edit is undone by writing the old values, a create by deleting the record
+    where Buildium allows that, a delete by creating the record again under a
+    new ID.
+
+    Refused if the record has changed since, because undoing would discard that
+    too, and if the change was made in another Buildium account. The same write
+    guardrails apply as to any write, and an undo is itself recorded and can be
+    undone.
+    """
+    rt = get_runtime()
+    if rt.changes.off:
+        return _err(InvalidArgument("BUILDIUM_CHANGE_LOG is off, so changes are not recorded."))
+    async with rt.changes.lock:
+        try:
+            return await _undo(rt, change_id, confirm)
+        except (CannotUndo, GuardViolation, NotRecorded, BuildiumError) as exc:
+            return _err(exc)
+
+
+async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
+    change = rt.changes.get(change_id)
+    if change["host"] != rt.config.host:
+        raise CannotUndo(f"This change was made on {change['host']}, and this server is now "
+                         f"connected to {rt.config.host}.")
+    if change["account"] != rt.changes.account:
+        raise CannotUndo("This change was made with a different Buildium client ID, so it may "
+                         "be another account's record. Connect with that one to undo it.")
+    if change.get("undone_by"):
+        raise CannotUndo(f"This change was already undone, by {change['undone_by']}. Undo that "
+                         "one to bring it back.")
+
+    changes.plan_undo(rt.index, change)  # the reason it cannot be, before any request
+    now, notes = await _state_to_undo(rt, change)
+    plan = changes.plan_undo(rt.index, change, now)
+    if plan.find_upload is not None:
+        plan.path = await _find_upload(rt, plan.path, plan.find_upload)
+    upload = _file_to_restore(plan) if plan.saved_file else None
+
+    resolved = rt.index.resolve_path(plan.method, plan.path)
+    if resolved is None:
+        raise CannotUndo(f"Buildium has no {plan.method} for {plan.path}.")
+    check_write(plan.method, plan.path, plan.body, rt.tracker, confirm=True,
+                declared_names=rt.index.name_fields(resolved[0]),
+                unknown_field=rt.index.unknown_field(resolved[0], plan.body))
+
+    before = change.get("before")
+    edit = plan.method in ("PUT", "PATCH") or changes.is_upsert(plan.path)
+    out: dict[str, Any] = {"ok": True, "applied": False,
+                           "undoes": f"{change['method']} {change['path']}"}
+    if edit:
+        out["restores"] = [{"field": f, "now": a, "restored_to": b}
+                           for f, a, b in changes.differences(now, before)]
+    notes += plan.notes
+    if notes:
+        out["notes"] = notes
+    if plan.not_restorable:
+        out["not_restored"] = plan.not_restorable
+    if not confirm:
+        out["would_send"] = {"method": plan.method, "path": plan.path, "query": plan.query,
+                             "body": plan.body}
+        out["next"] = "Nothing was sent. Call again with confirm=true to do this."
+        return out
+
+    reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
+                               upload=upload, undoes=change_id)
+    out.update(applied=True, change=made)
+    if isinstance(reply, Response) and plan.method == "POST" and isinstance(reply.data, dict):
+        out["new_id"] = reply.data.get("Id")
+    if edit:
+        after = rt.changes.get(made["id"]).get("after")
+        left = changes.differences(after, before)
+        out["matches_original"] = not left
+        if left:
+            out["still_different"] = [{"field": f, "now": a, "original": b} for f, a, b in left]
+    return out
+
+
+async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list[str]]:
+    """The record as it is now, having checked that the change still stands and
+    nothing has been done to it since."""
+    method, path = change["method"], change["path"]
+    look = change.get("state_path") or change.get("created_path")
+    if not look or not rt.index.resolve_path("GET", look):
+        return None, []
+    now = await _read_state(rt, look, change.get("state_query") or {})
+    before, after = change.get("before"), change.get("after")
+    done = change["result"] == changes.DONE
+
+    if method == "DELETE":
+        if now is not None:
+            raise CannotUndo("The record is there, so the delete never took effect or has "
+                             "been reversed already.")
+        return None, []
+    if now is None and (after is not None or before is not None):
+        raise CannotUndo("The record is no longer there.")
+    if change.get("state_path") and not changes.differences(before, now):
+        raise CannotUndo("The record is as it was before this change, so the change never took "
+                         "effect or has been reversed already.")
+    if path.endswith("activationrequest"):
+        return now, []  # only whether it is active is being put back
+    if not done or "after" not in change:
+        return now, ["What this change left behind was not recorded, so it cannot be told "
+                     "apart from later edits. Check what is listed under `restores`."]
+    later = changes.differences(after, now)
+    if later:
+        fields = ", ".join(f for f, _a, _b in later[:8])
+        raise CannotUndo(
+            f"The record has been changed since: {fields}. Undoing would discard that too. "
+            "buildium_list_changes with this change_id shows the old values, to put back "
+            "the ones you want with an ordinary edit.")
+    return now, []
+
+
+async def _find_upload(rt: Runtime, folder: str, name: str) -> str:
+    """The address of an uploaded file. Buildium answers an upload with the name
+    it stores the file under, not with an ID."""
+    rows = await _read_state(rt, folder, {})
+    for row in rows if isinstance(rows, list) else []:
+        if name and row.get("PhysicalFileName") == name:
+            return f"{folder}/{row['Id']}"
+    raise CannotUndo("The uploaded file is not listed there. Buildium takes a moment to "
+                     "process an upload; otherwise it has been deleted already.")
+
+
+def _file_to_restore(plan: changes.Plan) -> tuple[bytes, str]:
+    saved = Path(plan.saved_file or "")
+    try:
+        data = saved.read_bytes()
+    except OSError as exc:
+        raise CannotUndo(f"The copy of the deleted file cannot be read: {exc}") from exc
+    name = saved.name.split("-", 1)[-1]
+    plan.body = {**(plan.body or {}), "FileName": name}
+    return data, name
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +828,8 @@ def _upload_refusal(source: Path) -> str | None:
     # Compared as files, not as strings: on macOS another case, or a path
     # through /System/Volumes/Data, names the same file and resolves unchanged.
     config = get_runtime().config
-    for own in (*paths.env_file_candidates(), config.run_log, config.artifact_log):
+    for own in (*paths.env_file_candidates(), config.run_log, config.artifact_log,
+                config.change_log):
         if own is not None and _same_file(resolved, own):
             return "it is one of this server's own .env or log files"
     for folder in (paths.config_dir(), paths.state_dir()):
@@ -583,10 +921,12 @@ async def upload_file(
         return {"ok": False, "error": f"Could not read {source}: {exc}"}
 
     try:
-        result = await rt.client.upload_file(upload_path, metadata, payload, source.name)
-    except BuildiumError as exc:
+        async with rt.changes.lock:
+            result, change = await _write(rt, "POST", upload_path, {}, metadata,
+                                          upload=(payload, source.name))
+    except (BuildiumError, NotRecorded) as exc:
         return _err(exc)
-    return {"ok": True, **result, "title": metadata.get("Title"),
+    return {"ok": True, **result, "title": metadata.get("Title"), "change": change,
             **({"not_sent": not_sent} if not_sent else {})}
 
 

@@ -29,7 +29,7 @@ from buildium_mcp.guards import (  # noqa: E402
     FixtureTracker,
     GuardViolation,
     _collect_names,
-    _extract_name,
+    extract_name,
     check_write,
 )
 from buildium_mcp.shaping import list_result, project  # noqa: E402
@@ -328,15 +328,15 @@ def test_collect_names_reports_top_level_before_nested():
 
 def test_extract_name_still_prefers_the_records_own_label():
     """The artifact log wants the record's name, not a passenger's."""
-    assert _extract_name({"Name": "outer", "Child": {"Name": "inner"}}) == "outer"
+    assert extract_name({"Name": "outer", "Child": {"Name": "inner"}}) == "outer"
 
 
 def test_extract_name_now_finds_a_nested_label_where_there_was_none():
-    assert _extract_name(_lease("ZZ-MCPTEST-Dana")) == "ZZ-MCPTEST-Dana"
+    assert extract_name(_lease("ZZ-MCPTEST-Dana")) == "ZZ-MCPTEST-Dana"
 
 
 def test_name_fields_are_ranked_within_a_node():
-    assert _extract_name({"Title": "t", "Name": "n"}) == "n"
+    assert extract_name({"Title": "t", "Name": "n"}) == "n"
 
 
 def test_only_a_null_name_is_no_name():
@@ -1617,7 +1617,7 @@ def test_guarded_decorator_does_not_alter_any_tool_schema():
     from buildium_mcp import server as server_mod
 
     tools = asyncio.run(server_mod.mcp.list_tools())
-    assert len(tools) == 20, f"expected 20 tools, found {len(tools)}"
+    assert len(tools) == 22, f"expected 22 tools, found {len(tools)}"
 
     for tool in tools:
         schema = tool.parameters
@@ -2705,7 +2705,8 @@ async def test_call_endpoint_accepts_a_list_body(monkeypatch):
     sent = []
 
     def handler(request):
-        sent.append((request.method, request.url.path, _json.loads(request.content)))
+        if request.method != "GET":  # the values as they were, for the change log
+            sent.append((request.method, request.url.path, _json.loads(request.content)))
         return httpx.Response(200, json=[])
 
     try:

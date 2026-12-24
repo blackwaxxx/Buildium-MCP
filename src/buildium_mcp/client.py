@@ -116,9 +116,11 @@ class ReadOnlyTransportGuard(httpx.AsyncBaseTransport):
 class BuildiumError(RuntimeError):
     """An API error already translated into something actionable."""
 
-    def __init__(self, message: str, *, status: int | None = None):
+    def __init__(self, message: str, *, status: int | None = None, uncertain: bool = False):
         super().__init__(message)
         self.status = status
+        # The request may have been acted on, although no proper answer came.
+        self.uncertain = uncertain or (status is not None and not 400 <= status < 500)
 
 
 @dataclass
@@ -302,12 +304,12 @@ class BuildiumClient:
                 )
                 # The type, because a timeout has no text of its own.
                 reason = f"{type(exc).__name__} {self.scrub(str(exc))}".strip()
-                after = (" It was not sent." if isinstance(
-                    exc, (httpx.ConnectError, httpx.ConnectTimeout))
-                    else _outcome_unknown(method, path))
+                sent = not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                after = _outcome_unknown(method, path) if sent else " It was not sent."
                 raise BuildiumError(
                     f"Network error calling {method} {path}: {reason}. Check "
-                    f"connectivity and that the base URL is reachable.{after}"
+                    f"connectivity and that the base URL is reachable.{after}",
+                    uncertain=sent,
                 ) from exc
 
             elapsed_ms = round((time.monotonic() - started) * 1000)
@@ -509,7 +511,8 @@ class BuildiumClient:
             )
             raise BuildiumError(
                 f"The {purpose} failed on the way to the storage host "
-                f"({type(exc).__name__}). {retry}"
+                f"({type(exc).__name__}). {retry}",
+                uncertain=True,
             ) from exc
         self._audit({**audit, "status": resp.status_code,
                      "bytes": len(kwargs.get("content", resp.content))})

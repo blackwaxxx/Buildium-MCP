@@ -222,3 +222,27 @@ def resolve_log_paths() -> tuple[Path | None, Path | None, str | None]:
 
     reason = None if run_log else "disabled by BUILDIUM_RUN_LOG"
     return run_log, artifact_log, reason
+
+
+def resolve_change_log() -> tuple[Path | None, str | None]:
+    """Return ``(change_log, problem)``. Both None means it was turned off.
+
+    Kept apart from the other two logs because it is not optional in the same
+    way: a write is refused when this one cannot be kept.
+    """
+    override = os.getenv("BUILDIUM_CHANGE_LOG", "").strip()
+    if override.lower() in LOG_OFF:
+        return None, None
+    target = Path(override).expanduser() if override else state_dir() / "changes.log"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError as exc:
+        return None, f"cannot create {target.parent}: {exc.strerror or exc}"
+    if not os.access(target if target.exists() else target.parent, os.W_OK):
+        return None, f"{target} is not writable"
+    return target, None
+
+
+def deleted_files_dir() -> Path:
+    """Copies of files deleted from Buildium, kept so a delete can be undone."""
+    return state_dir() / "deleted-files"

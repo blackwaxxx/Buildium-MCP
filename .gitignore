@@ -1,6 +1,8 @@
 # Secrets — never commit
 .env
-.env.eval
+.env.*
+!.env.example
+!.env.eval.example
 # Local backups of MCP client configs; these contain credentials.
 backup-*.json
 backup-*.yaml

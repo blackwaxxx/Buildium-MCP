@@ -431,13 +431,10 @@ class SpecIndex:
     def unknown_field(self, ep: Endpoint, body: Any) -> str | None:
         """The first thing in `body` this endpoint's schema does not have, as a
         path like 'Tenants[0].Nickname', or None. Case matters."""
-        op = self.spec["paths"][ep.path][ep.method]
-        content = self._follow(op.get("requestBody") or {}).get("content") or {}
-        media = content.get("application/json") or next(iter(content.values()), {})
-        pending: list[tuple[str, Any, Any]] = [("", body, media.get("schema") or {})]
+        pending: list[tuple[str, Any, Any]] = [("", body, self.body_schema(ep))]
         while pending:
             where, value, schema = pending.pop()
-            properties, items, is_open = self._shape(schema)
+            properties, items, is_open = self.shape(schema)
             if isinstance(value, dict):
                 for key, child in value.items():
                     path = f"{where}.{key}" if where else str(key)
@@ -451,7 +448,24 @@ class SpecIndex:
                 pending.extend((f"{where}[{i}]", v, items) for i, v in enumerate(value))
         return None
 
-    def _shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
+    def body_schema(self, ep: Endpoint) -> Any:
+        """The schema of this endpoint's request body, unresolved."""
+        op = self.spec["paths"][ep.path][ep.method]
+        content = self._follow(op.get("requestBody") or {}).get("content") or {}
+        media = content.get("application/json") or next(iter(content.values()), {})
+        return media.get("schema") or {}
+
+    def reply_schema(self, ep: Endpoint) -> Any:
+        """The schema of what this endpoint answers with, unresolved."""
+        replies = self.spec["paths"][ep.path][ep.method].get("responses") or {}
+        for status, reply in replies.items():
+            if str(status).startswith("2"):
+                content = self._follow(reply).get("content") or {}
+                media = content.get("application/json") or next(iter(content.values()), {})
+                return media.get("schema") or {}
+        return {}
+
+    def shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
         """(properties, item schema, whether undescribed keys are expected)."""
         properties: dict[str, Any] = {}
         items = None
