@@ -822,7 +822,7 @@ async def undo_change(
 def _refuse_second_recreation(change: dict[str, Any]) -> None:
     """A deleted record comes back under a new ID, so nothing at the old address
     says that it has. Only the log does."""
-    if change["method"] != "DELETE" or not re.search(r"/\d+$", change["path"]):
+    if change["method"] != "DELETE" or not changes.returns_elsewhere(change["path"]):
         return
     if change.get("gone_again_by"):
         raise CannotUndo("The record was brought back and then deleted again, by "
@@ -905,7 +905,10 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
             out.setdefault("notes", []).append(
                 "Buildium accepted this, but the record could not be read afterwards to check it.")
             return out
-        left = changes.edited_differences(rt.index, change, done.get("after"), before)
+        # Of a PATCH too the whole record, or a field it did not name would be
+        # said to be back when it is not.
+        left = changes.edited_differences(rt.index, change, done.get("after"), before,
+                                          whole=True)
         out["matches_original"] = not left
         if not left and plan.not_restorable:
             out["matches_original"] = "as far as Buildium shows; see not_restored"
@@ -957,7 +960,8 @@ async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list
                          "change sent, so probably somebody else's.")
         return now, notes
     _refuse_if_changed(changes.edited_differences(rt.index, change, after, now)
-                       if change.get("state_path") else changes.differences(after, now),
+                       if change.get("state_path") else
+                       changes.created_differences(rt.index, change, after, now),
                        by=_later_change(rt, change))
     return now, []
 

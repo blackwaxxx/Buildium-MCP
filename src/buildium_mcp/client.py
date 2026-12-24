@@ -533,7 +533,11 @@ class BuildiumClient:
         """Run both halves of an upload. Returns the ticket plus the storage
         response status, so a caller can prove the bytes actually landed."""
         request_path = _confined(request_path, is_upload_request_path, "upload")
-        ticket = await self.request("POST", request_path, body=metadata)
+        try:
+            ticket = await self.request("POST", request_path, body=metadata)
+        except BuildiumError as exc:
+            exc.uncertain = False  # it only asks where to send the file
+            raise
         data = ticket.data if isinstance(ticket.data, dict) else {}
         upload_url = data.get("UploadUrl") or data.get("BucketUrl")
         if not upload_url:
@@ -561,7 +565,7 @@ class BuildiumClient:
             # Only the code: the rest of an S3 error quotes the access key and
             # what was signed.
             code = re.search(r"<Code>([A-Za-z0-9]{1,64})</Code>", resp.text)
-            raise BuildiumError(
+            error = BuildiumError(
                 f"Buildium accepted the upload request but the storage host "
                 f"rejected the bytes with HTTP {resp.status_code}. "
                 "SignatureDoesNotMatch here means the signed headers were not "
@@ -570,6 +574,8 @@ class BuildiumClient:
                 + (f" The host's code was {code[1]}." if code else ""),
                 status=resp.status_code,
             )
+            error.physical_file_name = data.get("PhysicalFileName")
+            raise error
         return {
             "physical_file_name": data.get("PhysicalFileName"),
             "storage_status": resp.status_code,
@@ -670,7 +676,8 @@ class BuildiumClient:
 def _outcome_unknown(method: str, path: str) -> str:
     """What to say after a write that got no proper answer. Repeated blindly, a
     charge that did go through is posted twice."""
-    if method in SAFE_METHODS or is_download_request_path(path):
+    if (method in SAFE_METHODS or is_download_request_path(path)
+            or is_upload_request_path(path)):
         return ""
     return " It may have gone through: check before sending it again."
 

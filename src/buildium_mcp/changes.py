@@ -87,10 +87,12 @@ class ChangeLog:
                 try:
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
-                except OSError as exc:
+                except BlockingIOError as exc:
                     if asyncio.get_running_loop().time() >= deadline:
                         raise CannotUndo("Another undo is running. Try again when it has "
                                          "finished.") from exc
+                except OSError:  # a disk that has no locks
+                    break
                 await asyncio.sleep(0.05)
             yield
 
@@ -192,7 +194,25 @@ class ChangeLog:
                     # would bring back two.
                     change["gone_again_by"] = undo["undone_by"]
                 del change["undone_by"]
+        self._join_deletes(changes)
         return list(changes.values()), unreadable
+
+    @staticmethod
+    def _join_deletes(changes: dict[str, dict[str, Any]]) -> None:
+        """A delete tried twice is one delete. What has become of the record is
+        said on each, so that it is brought back once."""
+        same: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+        for change in changes.values():
+            if (change["method"] == "DELETE" and change["result"] != FAILED
+                    and returns_elsewhere(change["path"])):
+                same.setdefault((change["host"], change["account"], change["path"]),
+                                []).append(change)
+        for tries in same.values():
+            for fate in ("undone_by", "gone_again_by", "undo_unanswered"):
+                known = next((c[fate] for c in tries if c.get(fate)), None)
+                if known:
+                    for change in tries:
+                        change.setdefault(fate, known)
 
     @staticmethod
     def _stands_reversed(change: dict[str, Any], changes: dict[str, dict[str, Any]]) -> bool:
@@ -261,6 +281,12 @@ def is_upsert(path: str) -> bool:
     return _UPSERT.search(path) is not None
 
 
+def returns_elsewhere(path: str) -> bool:
+    """Whether a record deleted here comes back under another ID. A listing or a
+    move-out is found by the unit or the tenant, and returns to its address."""
+    return re.search(r"/\d+$", path) is not None and "/moveouts/" not in path
+
+
 def is_stored_file(path: str) -> bool:
     return _STORED_FILE.search(path) is not None
 
@@ -293,7 +319,8 @@ def state_query(method: str, path: str, query: dict[str, Any], body: Any) -> dic
     body = body if isinstance(body, dict) else {}
     found = {"readingdate": query.get("readingdate") or body.get("ReadingDate"),
              "metertype": query.get("metertype") or body.get("MeterType")}
-    return {k: v for k, v in found.items() if v}
+    # A day, whatever time it is written with.
+    return {k: str(v)[:10] if k == "readingdate" else v for k, v in found.items() if v}
 
 
 def readings_of(reply: dict[str, Any], day: Any) -> dict[str, Any] | None:
@@ -559,12 +586,13 @@ def _without_row_ids(value: Any) -> Any:
 
 
 def edited_differences(
-    index: SpecIndex, change: dict[str, Any], a: Any, b: Any,
+    index: SpecIndex, change: dict[str, Any], a: Any, b: Any, *, whole: bool = False,
 ) -> list[tuple[str, Any, Any]]:
     """Where two readings differ in something this change's request can write.
 
     The rest is not what an edit did or an undo can discard: a bank balance
-    moves, and the rows of a bill get new IDs each time it is saved.
+    moves, and the rows of a bill get new IDs each time it is saved. For a PATCH
+    only what it named counts, unless the `whole` record is asked about.
     """
     resolved = index.resolve_path(change["method"], change["path"])
     if resolved is None or change.get("state_path") != _own_state(index, change):
@@ -585,10 +613,30 @@ def edited_differences(
         raw = [_source(name, x) if isinstance(x, dict) else _MISSING for x in (a, b)]
         if _MISSING not in raw and not any(_top(f) == name for f, _a, _b in found):
             found += differences(*map(_without_row_ids, raw), name)
-    if change["method"] == "PATCH" and isinstance(change.get("body"), dict):
+    if change["method"] == "PATCH" and isinstance(change.get("body"), dict) and not whole:
         named = {str(k).lower() for k in change["body"]}
         found = [d for d in found if _top(d[0]).lower() in named]
     return found
+
+
+def created_differences(
+    index: SpecIndex, change: dict[str, Any], a: Any, b: Any,
+) -> list[tuple[str, Any, Any]]:
+    """Where two readings of a record differ in something that is the record's.
+
+    Some show more: a board seat comes with its owner's phone numbers.
+    """
+    address = change["created_path"]
+    shown = _shown(index, address)
+    found: dict[str, tuple[str, Any, Any]] = {}
+    for method, path in (("POST", change["path"]), ("PUT", address), ("PATCH", address)):
+        resolved = index.resolve_path(method, path)
+        if resolved:
+            left, right = (_without_row_ids(rebuild(
+                index, index.body_schema(resolved[0]), x, shown=shown, as_shown=True))
+                for x in (a, b))
+            found.update({d[0]: d for d in differences(left, right)})
+    return list(found.values())
 
 
 def _top(name: str) -> str:
@@ -730,7 +778,8 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
                    if row.get("DefinitionId") not in had]
         return Plan("POST", change["path"], body=_drop_dead_ids(wanted, current))
 
-    settled = _settle(wanted, current, missing)
+    # Before the record has been read, nobody can say which nulls are needed.
+    settled = _settle(wanted, current, missing) if now is not None else wanted
     body = _drop_dead_ids(settled, current)
     renewed = body != settled and "/customfields/definitions/" in change["path"]
     if change["method"] == "PATCH":
@@ -828,9 +877,11 @@ def _keep_unreadable(body: dict[str, Any], sent: Any, missing: list[str]) -> lis
         parts = [int(p) if p.isdigit() else p for p in re.findall(r"[^.\[\]]+", name)]
         source, target = sent, body
         for part in parts[:-1]:
+            if isinstance(part, int):
+                source = _same_row(source, target, part)
+            else:
+                source = _child(source, part)
             target = _child(target, part, make=True)
-            source = (_same_row(source, target) if isinstance(part, int)
-                      else _child(source, part))
         value = _child(source, parts[-1])
         if value is not None and isinstance(target, dict):
             target[parts[-1]] = value
@@ -838,18 +889,21 @@ def _keep_unreadable(body: dict[str, Any], sent: Any, missing: list[str]) -> lis
     return kept
 
 
-def _same_row(rows: Any, row: Any) -> Any:
-    """The one of the edit's rows that is about what `row` is about, if exactly
-    one is. By the account and the entity it names, never by its position."""
+def _same_row(rows: Any, wanted: Any, position: int) -> Any:
+    """The edit's row that is about what the wanted one here is about, if there is
+    one of each. By the account and the entity named, never by position."""
     def about(x: Any) -> str:
         named = {str(k).lower(): v for k, v in x.items()
                  if str(k) != "Id" and (str(k).endswith("Id") or isinstance(v, dict))}
         return json.dumps(named, sort_keys=True) if named else ""
 
-    if not isinstance(rows, list) or not isinstance(row, dict) or not about(row):
+    if not isinstance(rows, list) or not isinstance(wanted, list) or (
+            not isinstance(wanted[position], dict)):
         return None
-    same = [x for x in rows if isinstance(x, dict) and about(x) == about(row)]
-    return same[0] if len(same) == 1 else None
+    subject = about(wanted[position])
+    theirs, ours = ([x for x in side if isinstance(x, dict) and about(x) == subject]
+                    for side in (rows, wanted))
+    return theirs[0] if subject and len(theirs) == len(ours) == 1 else None
 
 
 def _child(node: Any, part: str | int, *, make: bool = False) -> Any:
