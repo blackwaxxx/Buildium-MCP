@@ -174,6 +174,10 @@ class ChangeLog:
 # Creates that overwrite: what was there before matters as it does for a PUT.
 _UPSERT = re.compile(r"/customfields/entityType/[^/]+/entityId/[^/]+/values$")
 
+# Request fields that make something happen rather than say what the record is.
+# Sent again by an undo, they would make it happen again.
+_HAPPENS_ONCE = re.compile(r"Message$|Send|Notify")
+
 # Requests that switch a record's state, and the request that switches it back.
 _OPPOSITE = {"inactivationrequest": "reactivationrequest",
              "reactivationrequest": "inactivationrequest"}
@@ -337,7 +341,7 @@ def rebuild(index: SpecIndex, schema: Any, record: Any, where: str = "",
         return [rebuild(index, items, row, f"{where}[{i}]", missing, shown_items)
                 for i, row in enumerate(rows)]
     if not properties or record is None:
-        return record
+        return _as_number(index, schema, record)
     if isinstance(record, list):
         if set(properties) & {"Home", "Work", "Mobile", "Fax"}:
             return _phones(record, where, missing)
@@ -354,12 +358,23 @@ def rebuild(index: SpecIndex, schema: Any, record: Any, where: str = "",
         value = _source(name, record)
         if value is _MISSING and _source(name, outline) is not _MISSING:
             value = None
-        if value is _MISSING or _is_masked(name, value):
-            missing.append(path)
-        else:
-            out[name] = rebuild(index, child, value, path, missing,
-                                shown_properties.get(name))
+        if value is not _MISSING and not _is_masked(name, value):
+            value = rebuild(index, child, value, path, missing, shown_properties.get(name))
+            if value is not _MISSING:
+                out[name] = value
+                continue
+        missing.append(path)
     return out
+
+
+def _as_number(index: SpecIndex, schema: Any, value: Any) -> Any:
+    """`value`, where the request wants a number and the record has text."""
+    if isinstance(value, str) and index.kind(schema) in ("integer", "number"):
+        try:
+            return int(value) if value.isdigit() else float(value)
+        except ValueError:
+            return _MISSING
+    return value
 
 
 def _phones(rows: list[Any], where: str, missing: list[str]) -> dict[str, Any]:
@@ -516,6 +531,12 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
                          f"were is not known: {', '.join(missing) or 'none are recorded'}.")
 
     notes = []
+    posted = [name for name in missing if _HAPPENS_ONCE.match(name)
+              and _dig(sent, name) not in (_MISSING, None, False)]
+    if posted:
+        notes.append(f"{', '.join(posted)} was acted on when the change was made, and an "
+                     "undo cannot take that back. It is not sent again.")
+    missing = [name for name in missing if not _HAPPENS_ONCE.match(name)]
     kept = _keep_unreadable(body, sent, missing)
     if kept:
         notes.append(f"Buildium does not show {', '.join(kept)} in full, so the undo "

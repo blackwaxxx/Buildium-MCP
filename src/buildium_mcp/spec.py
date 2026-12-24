@@ -465,6 +465,15 @@ class SpecIndex:
                 return media.get("schema") or {}
         return {}
 
+    def kind(self, schema: Any) -> str | None:
+        """The JSON type of a schema node: "integer", "string" and so on."""
+        node = self._follow(schema) if isinstance(schema, dict) else {}
+        for part in (node, *(node.get("allOf") or [])):
+            found = self._follow(part).get("type")
+            if found:
+                return found
+        return None
+
     def shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
         """(properties, item schema, whether undescribed keys are expected)."""
         properties: dict[str, Any] = {}

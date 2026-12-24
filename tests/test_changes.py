@@ -66,6 +66,7 @@ class Fake:
     def _stored(body):
         """What a body looks like when read back, for the fields that differ."""
         out = dict(body)
+        out.pop("Message", None)  # goes into a task's history, not the task
         if isinstance(out.get("PhoneNumbers"), dict):
             types = {"Home": "Home", "Work": "Office", "Mobile": "Cell", "Fax": "Fax"}
             out["PhoneNumbers"] = [{"Number": v, "Type": types[k]}
@@ -601,3 +602,23 @@ async def test_the_change_log_cannot_be_uploaded(start, tmp_path):
     await edit()
     result = await server.upload_file(str(log), "x", 1)
     assert result["ok"] is False and "Refusing to upload" in result["error"]
+
+
+async def test_a_message_is_not_posted_again_by_an_undo(start):
+    """It went into the task's history when the edit was made. It is not a
+    field of the task, and sending it back would tell people twice."""
+    fake = start({"/v1/tasks/todorequests/4": {"Id": 4, "Title": "old"}})
+    made = await edit("/v1/tasks/todorequests/4", body={"Title": "new", "Message": "Hello"})
+    result = await server.undo_change(made["change"]["id"], confirm=True)
+    sent = json.loads(fake.sent("PUT")[-1].content)
+    assert sent["Title"] == "old" and "Message" not in sent
+    assert any("Message" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize("shown, sent", [("15", 15), ("Last day", None)])
+async def test_a_number_shown_as_text_goes_back_as_a_number(start, shown, sent):
+    card = {"Id": 3, "Name": "Card", "PaymentDueDay": shown}
+    fake = start({"/v1/creditcardaccounts/3": card})
+    made = await edit("/v1/creditcardaccounts/3", body={"Name": "New"})
+    await server.undo_change(made["change"]["id"], confirm=True)
+    assert json.loads(fake.sent("PUT")[-1].content).get("PaymentDueDay") == sent
