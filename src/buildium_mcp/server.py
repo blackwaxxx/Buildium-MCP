@@ -878,10 +878,13 @@ async def get_rental(
 ) -> dict[str, Any]:
     """Get one rental property by ID."""
     rt = get_runtime()
+    path = f"/v1/rentals/{rental_id}"
     try:
-        resp = await rt.client.request("GET", f"/v1/rentals/{rental_id}")
+        resp = await rt.client.request("GET", path)
     except BuildiumError as exc:
         return _err(exc)
+    if isinstance(resp.data, str):
+        return _err(rt.client.not_json(path, resp.status))
     return _with_data({"ok": True}, resp.data, fields)
 
 
@@ -942,10 +945,13 @@ async def get_lease(
 ) -> dict[str, Any]:
     """Get one lease by ID, including tenants and rent terms."""
     rt = get_runtime()
+    path = f"/v1/leases/{lease_id}"
     try:
-        resp = await rt.client.request("GET", f"/v1/leases/{lease_id}")
+        resp = await rt.client.request("GET", path)
     except BuildiumError as exc:
         return _err(exc)
+    if isinstance(resp.data, str):
+        return _err(rt.client.not_json(path, resp.status))
     return _with_data({"ok": True}, resp.data, fields)
 
 
@@ -1178,12 +1184,12 @@ async def lease_roster(
             "lease_id for lease ids and names."
         )
     if lease_id is not None and not roster and isinstance(lease.data, dict):
-        if left:
-            why = "Everyone on it has moved out."
-        elif statuses or property_id is not None:
+        if not wanted({"Id": lease_id, **lease.data}):
             why = "It does not match the other filters."
         elif fixture_tenants:
-            why = "Its only tenants are test records, which were left out."
+            why = "The only tenants still on it are test records, which were left out."
+        elif left or lease.data.get("Tenants"):
+            why = "Everyone on it has moved out."
         else:
             why = "Buildium lists no tenants on it."
         out["roster_note"] = (

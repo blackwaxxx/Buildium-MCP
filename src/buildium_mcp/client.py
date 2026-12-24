@@ -429,6 +429,8 @@ class BuildiumClient:
                 problem = f"Stopped after {len(records)} records with more remaining."
                 break
 
+        if records and known is not None and known < offset:
+            known = None
         return Scan(records, stopped=problem, changed=changed, start=start, total=known)
 
     # -- files: Buildium's two-step signed-URL flow ------------------------

@@ -307,6 +307,7 @@ async def test_a_roster_that_stops_short_offers_no_offset(buildium, monkeypatch)
     ({"exclude_fixtures": True}, [{"Id": 1, "FirstName": "ZZ-MCPTEST-a", "Leases": [{"Id": 80}]}],
      "test"),
     ({"lease_status": "Active"}, [_tenant(1, (80, 5, "Past"))], "filters"),
+    ({"lease_status": "Past"}, [], "no tenants"),
 ])
 async def test_the_reason_a_lease_is_empty_is_the_real_one(buildium, arguments, tenants, words):
     buildium(lambda r: httpx.Response(200, json=(
@@ -314,7 +315,35 @@ async def test_the_reason_a_lease_is_empty_is_the_real_one(buildium, arguments, 
         if r.url.path == "/v1/leases/80" else tenants)))
     note = (await server.lease_roster(lease_id=80, **arguments))["roster_note"]
     assert words in note
-    assert ("filters" in note) == ("lease_status" in arguments)
+
+
+@pytest.mark.parametrize("fixture_status, words", [
+    ("Current", "test records"), ("MovedOut", "moved out")])
+async def test_a_lease_left_by_everyone_real_says_so(buildium, fixture_status, words):
+    lease = {"Id": 80, "LeaseStatus": "Active", "PropertyId": 5, "Tenants": [
+        {"Id": 1, "Status": "MovedOut"}, {"Id": 2, "Status": fixture_status}]}
+    rows = [{"Id": 1, "FirstName": "Ann", "Leases": [lease]},
+            {"Id": 2, "FirstName": "ZZ-MCPTEST-b", "Leases": [lease]}]
+    buildium(lambda r: httpx.Response(
+        200, json=lease if r.url.path == "/v1/leases/80" else rows))
+    result = await server.lease_roster(lease_id=80, exclude_fixtures=True)
+    assert words in result["roster_note"]
+
+
+async def test_a_total_the_records_contradict_is_not_reported(buildium):
+    def handler(request):
+        reply = collection(1500, header=False)(request)
+        reply.headers["X-Total-Count"] = "0"
+        return reply
+
+    buildium(handler)
+    assert "total_count" not in await server.list_leases(all_pages=True)
+
+
+async def test_a_comma_in_free_text_is_text(buildium):
+    requests = buildium(collection(3))
+    result = await server.get_endpoint("/v1/leases", query={"tenantname": "Smith,"})
+    assert result["ok"] is True and requests[0].url.params["tenantname"] == "Smith,"
 
 
 async def test_a_tenant_who_left_and_came_back_is_there(buildium):

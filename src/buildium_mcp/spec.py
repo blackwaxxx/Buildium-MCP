@@ -138,6 +138,8 @@ class Endpoint:
     # Query parameters by name, with the values each accepts, if listed.
     query_params: dict[str, tuple[str, ...]] = field(
         repr=False, compare=False, default_factory=dict)
+    # Those that take several values, separated by commas.
+    list_params: frozenset[str] = frozenset()
     _path_tokens: frozenset[str] = field(repr=False, default=frozenset())
     _search_tokens: frozenset[str] = field(repr=False, default=frozenset())
     _field_tokens: frozenset[str] = field(repr=False, default=frozenset())
@@ -241,6 +243,10 @@ class SpecIndex:
                         p["name"]: self._enum(p.get("schema") or {})
                         for p in params if p.get("in") == "query"
                     },
+                    list_params=frozenset(
+                        p["name"] for p in params if p.get("in") == "query"
+                        and self._follow(p.get("schema") or {}).get("type") == "array"
+                    ),
                     _path_tokens=frozenset(map(_stem, _tokenize(path))),
                     _search_tokens=tokens,
                     _field_tokens=frozenset(self._property_tokens(
@@ -341,7 +347,12 @@ class SpecIndex:
             if name in clean:
                 return {}, f"{name!r} is given more than once, in different cases."
             is_list = isinstance(value, (list, tuple))
-            values = list(value) if is_list else str(value).split(",")
+            if is_list:
+                values = list(value)
+            elif name in ep.list_params or ep.query_params.get(name):
+                values = str(value).split(",")
+            else:
+                values = [value]  # a comma in a name is part of the name
             if not values or any(v is None or not str(v).strip() for v in values):
                 return {}, (f"{name!r} is empty, or has an empty item. Buildium treats "
                             "that as no filter and returns everything. If a lookup found "

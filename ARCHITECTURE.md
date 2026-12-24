@@ -171,9 +171,9 @@ never in a record, and signed URLs are replaced by a placeholder.
 
 `BuildiumClient.scan` ends where Buildium's `X-Total-Count` header says the
 collection does, and reports the result as incomplete if the records run out
-sooner or the total moves between pages. Without that header it infers the end from a short page, and at the record cap
-issues a `limit=1` probe to determine whether the result is *actually*
-truncated. Either way a partial answer is labelled rather than silently wrong,
-and a response that is not a list is an error rather than an empty page.
-Fixture exclusion is computed from server rows, not kept rows, so filtering
-cannot corrupt the offsets.
+sooner or the total moves between pages. Without that header it infers the end
+from a short page, and at the record cap issues a `limit=1` probe to determine
+whether the result is *actually* truncated. Either way a partial answer is
+labelled rather than silently wrong, and a response that is not a list is an
+error rather than an empty page. Fixture exclusion is computed from server rows,
+not kept rows, so filtering cannot corrupt the offsets.

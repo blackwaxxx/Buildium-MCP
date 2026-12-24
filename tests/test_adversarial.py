@@ -416,6 +416,8 @@ async def test_a_web_page_is_not_an_answer(start, flags):
     start(production=False, reply=lambda r: httpx.Response(200, text="<html>Down</html>"))
     result = await server.get_endpoint("/v1/rentals", **flags)
     assert result["ok"] is False and "single record" not in result["error"]
+    assert (await server.get_lease(1))["ok"] is False
+    assert (await server.get_rental(1))["ok"] is False
 
 
 async def test_an_error_reply_with_an_odd_message_is_an_error_result(start):
