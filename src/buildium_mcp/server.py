@@ -613,7 +613,9 @@ async def _write(
         # Read back, not taken from the reply: an undo compares the record with
         # this, and the two must have been read the same way.
         try:
-            seen = {"after": await _read_state(rt, look, after_query or state_query)}
+            after = await _read_state(rt, look, after_query or state_query)
+            seen = {"after": after} if after is not None else {
+                "after_error": f"GET {look} found nothing right after the change."}
         except BuildiumError as exc:
             seen = {"after_error": str(exc)}
         problem = log.finish(change_id, seen) or problem
@@ -820,7 +822,10 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
     elsewhere = _wrong_account(rt, change)
     if elsewhere:
         raise CannotUndo(elsewhere)
-    if change.get("undone_by") and not change.get("state_path"):
+    # For an edit, the record itself says whether the undo took. Nothing does for a
+    # record made again under another ID.
+    if change.get("undone_by") and (
+            change["method"] == "DELETE" or not change.get("state_path")):
         raise CannotUndo(_undone(change))
     if change["method"] == "DELETE" and change.get("undo_unanswered"):
         raise CannotUndo(f"An earlier undo, {change['undo_unanswered']}, never got an answer, so "
@@ -900,8 +905,7 @@ async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list
 
     if method == "DELETE":
         if now is not None:
-            raise CannotUndo(_undone(change) if change.get("undone_by") else
-                             "The record is there, so the delete never took effect or has "
+            raise CannotUndo("The record is there, so the delete never took effect or has "
                              "been reversed already.")
         return None, []
     if now is None and (after is not None or before is not None):
