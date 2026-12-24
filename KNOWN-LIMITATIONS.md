@@ -55,8 +55,8 @@ use `production-write` with `BUILDIUM_WRITE_MODE=open` and mean it.
 
 ## `all_pages` returns at most 1000 records, `count_only` counts to 100,000
 
-The list tools and `buildium_call_endpoint` stop following pages at 1000
-records, and report `complete: false` when more remained. The limit is about the
+The list tools, `buildium_get` and `buildium_call_endpoint` stop following pages
+at 1000 records, and report `complete: false` when more remained. The limit is about the
 size of the answer, not the API: a lease record is about 1.6 KB and a tenant
 about 2.5 KB, so a thousand full records is already far more than an MCP client
 accepts as one tool result.
@@ -69,8 +69,8 @@ manual paging with `limit` (up to 1000) and `offset`. There is no server-side
 sum or grouping.
 
 `buildium_lease_roster` is not bound by the cap either, because it returns a
-compact join rather than the records. It reads up to 100,000 tenants, reads only one unit
-when given a lease, and above 300 leases returns counts instead of the
+compact join rather than the records. It reads up to 100,000 tenants, reads only
+one unit when given a lease, and above 300 leases returns counts instead of the
 tenant-by-tenant listing.
 
 ## "Created this session" is in memory only
@@ -120,7 +120,8 @@ Set `BUILDIUM_RUN_LOG=off` if that is not the trade you want.
 
 ## Coverage is uneven between reads and writes
 
-218 of 462 operations are verified: 178 GETs and 40 writes. The uncovered GETs
+218 of 462 operations were verified on 2026-09-16: 178 GETs and 40 writes. 13 of
+those are appliance operations Buildium has since retired. The uncovered GETs
 are `needs-setup` — the sandbox holds no record of the required type, so there
 is no id to call them with. The 184 unattempted writes are deliberate: the
 sandbox cannot be reset, so writes prove one representative round trip per
@@ -135,8 +136,8 @@ fresher copy if you need one; the index is built generically from `paths` and
 
 Two pieces of the code are tuned to this document's conventions and may need
 attention with a much newer spec: the deprecation-notice parser expects
-Buildium's literal `410 Gone` prose, and `hints.py` lists the
-endpoints with undeclared required parameters or a cap on date ranges, by path.
+Buildium's literal `410 Gone` prose, and `hints.py` lists, by path, the endpoints
+that require parameters the spec does not mark required or cap a date range.
 
 ## Rate limiting is minimal
 

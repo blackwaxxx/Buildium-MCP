@@ -1,7 +1,6 @@
 """Pure response-shaping helpers.
 
-Kept separate from server.py, which loads credentials at import time and so
-cannot be imported by an offline test.
+Kept separate from server.py so they can be tested without a configuration.
 """
 
 from __future__ import annotations
@@ -70,9 +69,9 @@ def with_data(out: dict[str, Any], data: Any, fields: list[str] | None) -> dict[
     return out
 
 
-# The fields Buildium uses for a record's human-readable label. Kept in step
-# with guards.NAME_FIELDS: the same field that makes a create identifiable as a
-# fixture is the one that identifies it on the way back out.
+# The fields Buildium uses for a record's human-readable label. A superset of
+# guards.NAME_FIELDS: whatever made a create identifiable as a fixture must
+# identify it on the way back out.
 NAME_FIELDS = ("Name", "Title", "Subject", "CategoryName", "CompanyName",
                "FirstName", "UnitNumber", "Memo")
 

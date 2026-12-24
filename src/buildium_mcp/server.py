@@ -22,7 +22,7 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from . import paths
+from . import __version__, paths
 from .banner import configure_logging, emit_banner
 from .client import BuildiumError
 from .config import is_download_request_path, is_upload_request_path
@@ -41,7 +41,7 @@ from .shaping import (
     with_data as _with_data,
 )
 
-mcp = FastMCP("buildium_mcp")
+mcp = FastMCP("buildium_mcp", version=__version__)
 
 
 def _startup_err(exc: StartupError) -> dict[str, Any]:
@@ -127,18 +127,21 @@ PropertyId = Annotated[int | None, Field(description="Only this rental property.
 LEASE_STATUSES = ("Active", "Past", "Future")
 
 
-class _UnknownLeaseStatus(ValueError):
-    """Buildium answers a status it does not know with an empty list, which
-    reads as "there are none". Refused here instead."""
+class InvalidArgument(ValueError):
+    """An argument that cannot mean anything, refused before a request."""
 
 
 def _lease_statuses(value: str | None) -> list[str]:
-    """The statuses in a comma-separated filter, spelled as Buildium does."""
+    """The statuses in a comma-separated filter, spelled as Buildium does.
+
+    Buildium answers a status it does not know with an empty list, which reads
+    as "there are none", so an unknown one is refused here instead.
+    """
     known = {status.lower(): status for status in LEASE_STATUSES}
     wanted = [part.strip() for part in (value or "").split(",") if part.strip()]
     for part in wanted:
         if part.lower() not in known:
-            raise _UnknownLeaseStatus(
+            raise InvalidArgument(
                 f"{part!r} is not a lease status. Use {', '.join(LEASE_STATUSES)}, "
                 "or several separated by commas. A lease past its end date whose "
                 "tenants have not moved out is still Active; find those by "
@@ -156,10 +159,6 @@ def _err(exc: Exception) -> dict[str, Any]:
         "type": type(exc).__name__,
         "status": getattr(exc, "status", None),
     }
-
-
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -215,8 +214,8 @@ def search_endpoints(
 ) -> dict[str, Any]:
     """Find Buildium API endpoints by keyword.
 
-    Searches paths, summaries, tags, and operation IDs across all 462
-    operations. Start here when you don't already know the exact path.
+    Searches paths, summaries, tags, operation IDs and field names across all
+    462 operations, and knows common synonyms. Start here when you don't already know the exact path.
     """
     index = get_index()
     results = index.search(query, limit=limit, method=method)
@@ -398,10 +397,10 @@ def _query_int(query: dict[str, Any] | None, name: str, default: int) -> int:
 def created_fixtures() -> dict[str, Any]:
     """List records created during this session, grouped by collection. These are
     the only records that updates and deletes are permitted against in 'fixtures'
-    mode. Also appended to created-records.log (see buildium_health for the
-    path) so they can be cleaned up after the process is gone."""
+    mode. Also appended to a file, named in `log`, so they can be cleaned up
+    after the process is gone."""
     rt = get_runtime()
-    return {"ok": True, "created": rt.tracker.summary(), "log": str(rt.config.artifact_log)}
+    return {"ok": True, "created": rt.tracker.summary(), "log": str(rt.config.artifact_log) if rt.config.artifact_log else None}
 
 
 # ---------------------------------------------------------------------------
@@ -635,9 +634,11 @@ MAX_SCAN_RECORDS = 100_000
 
 async def _count_all(
     rt: Runtime, path: str, query: dict[str, Any] | None,
-    exclude_fixtures: bool = False,
+    exclude_fixtures: bool | None = None,
 ) -> dict[str, Any]:
     """Follow every page and return only how many records there are.
+
+    `exclude_fixtures` is None for a tool that has no such parameter.
 
     Keeps one boolean per record, so it can read MAX_SCAN_RECORDS without
     holding them. Before this, "how many active leases" in a 5,000-lease
@@ -664,12 +665,14 @@ async def _count_all(
     }
     if fixtures:
         result["fixture_count"] = fixtures
-        result["fixtures_excluded"] = exclude_fixtures
+        result["fixtures_excluded"] = bool(exclude_fixtures)
         if not exclude_fixtures:
             result["fixture_note"] = (
                 f"{fixtures} of these {len(flags)} records are test fixtures "
-                f"(name starts with {prefix!r}). Pass exclude_fixtures=true to "
-                "count only genuine data."
+                f"(name starts with {prefix!r}). "
+                + ("Subtract them to count only genuine data."
+                   if exclude_fixtures is None else
+                   "Pass exclude_fixtures=true to count only genuine data.")
             )
     if truncated:
         result["truncation_note"] = (
@@ -803,7 +806,7 @@ async def list_leases(property_id: PropertyId = None,
     rt = get_runtime()
     try:
         statuses = _lease_statuses(lease_status)
-    except _UnknownLeaseStatus as exc:
+    except InvalidArgument as exc:
         return _err(exc)
     return await _get_list(rt, "/v1/leases", limit, offset,
                            {"propertyids": property_id,
@@ -910,14 +913,14 @@ async def lease_roster(
 
     Every matching tenant is read, following pagination; `complete` says
     whether that covered them all. Someone who has moved out of a lease that is
-    still active is left out and counted in moved_out_excluded. Above 300 leases only the counts are
-    returned (multi_tenant_lease_count and friends); narrow with property_id
-    or lease_id for lease ids and names.
+    still active is left out and counted in moved_out_excluded. Above 300
+    leases only the counts are returned (multi_tenant_lease_count and friends);
+    narrow with property_id or lease_id for lease ids and names.
     """
     rt = get_runtime()
     try:
         statuses = _lease_statuses(lease_status)
-    except _UnknownLeaseStatus as exc:
+    except InvalidArgument as exc:
         return _err(exc)
 
     # The status is applied below, to each tenant's own leases, and not sent as
@@ -945,6 +948,8 @@ async def lease_roster(
         """A tenant arrives with every lease they have ever had, so matching
         the query says nothing about any one of them."""
         if not isinstance(lease, dict) or lease.get("Id") is None:
+            return False
+        if lease_id is not None and lease["Id"] != lease_id:
             return False
         if statuses and lease.get("LeaseStatus") not in statuses:
             return False
@@ -981,7 +986,7 @@ async def lease_roster(
         lease_ids = [x["Id"] for x in matching if not has_left(x, tenant.get("Id"))]
         moved_out += len(matching) - len(lease_ids)
         # Read, but not on any lease that was asked about.
-        if not lease_ids and (statuses or property_id is not None):
+        if not matching and (statuses or property_id is not None or lease_id is not None):
             return None
         return person, lease_ids
 
@@ -1008,9 +1013,6 @@ async def lease_roster(
                 continue
         for lid in lease_ids:
             roster.setdefault(lid, []).append(person)
-
-    if lease_id is not None:
-        roster = {k: v for k, v in roster.items() if k == lease_id}
 
     multi = sorted(k for k, v in roster.items() if len(v) > 1)
     fixture_leases = sorted(

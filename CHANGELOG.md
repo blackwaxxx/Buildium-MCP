@@ -29,7 +29,7 @@
 - The date-range advice said every filter is capped at 365 days. Most have no
   cap, and emails are capped at 90. The advice now gives the cap that applied,
   and `buildium_describe_endpoint` states it before the call, under `notes`,
-  along with parameters Buildium requires but does not declare.
+  along with parameters Buildium requires but does not mark required.
 - `buildium_search_endpoints` finds "late fees", "eviction", "who owes rent",
   "lease ledger" and the like: it folds plurals, knows common synonyms, looks at
   the fields an endpoint returns, and weighs rare words above common ones.
@@ -60,12 +60,25 @@ Read tools that returned a partial or wrong answer with nothing to say so:
   with an empty list. An unknown status is now refused, with the valid ones.
 - The sixteen appliance operations Buildium retired on 2026-10-19 were still
   described as live. From its retirement date a notice says so.
+- `buildium_get` with `count_only` advised passing `exclude_fixtures`, which it
+  does not have.
+- With the request log turned off, `buildium_health` gave no reason.
+  `buildium_created_fixtures` gave the string "None" as the log's path.
+- The setup error pointed to `buildium_health` for where a `.env` is looked for,
+  which did not say. It is under `env_files_searched`.
+- The Claude Desktop setting "Allow changes in production" referred to the wrong
+  toggle for editing existing records.
 - `limit=0` returned a `next_offset` pointing back at the same page.
 
 ### Changed
 - `total_count`, `has_more` and `complete` come from Buildium's `X-Total-Count`
   header. The code assumed there was no total. Paging also no longer needs an
   extra request to find the end of a collection.
+- `truncated_at` is where reading stopped, which is the cap only if that is why.
+- The roster's `tenants_seen` counts tenants on the leases asked about, not every
+  tenant read on the way.
+- The server reports its own version to MCP clients rather than FastMCP's.
+- Requires httpx 0.28 or later.
 
 ## 0.2.1 — 2026-09-23
 

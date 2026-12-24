@@ -7,8 +7,9 @@ Sandbox by default. Reaching production takes two deliberate settings, and the
 read-only modes block writes in the transport rather than by policy.
 
 **[COVERAGE.md](COVERAGE.md)** records what is actually proven against a live
-sandbox: **218 of 462 operations verified, 0 broken.** That number is
-178 GET operations + 40 writes across twelve entity families. The remaining
+sandbox, on 2026-09-16: **218 of 462 operations verified, 0 broken.** That number
+is 178 GET operations + 40 writes across twelve entity families, and includes 13
+appliance operations Buildium has since retired. The remaining
 GETs are marked `needs-setup` — the sandbox holds no record of the required
 type, so there was no id to call them with — and each of the 184 unattempted
 writes carries its own stated reason.
@@ -104,7 +105,8 @@ and the real process environment beats all of them:
    package's own location, so it works whatever working directory the MCP
    client picks
 3. your platform config directory — `buildium_health` reports which files were
-   actually read, under `env_files_loaded`
+   actually read, under `env_files_loaded`, and all of these locations, under
+   `env_files_searched`
 
 `BUILDIUM_BASE_URL`, if you set it, must be an `https://` address: every request
 carries your secret in a header.
@@ -273,12 +275,13 @@ pytest                                 # offline, no credentials
 .venv/bin/python tests/stdio_check.py               # live sandbox
 ```
 
-The unit suite (388 tests) covers spec indexing, path resolution, response
+The unit suite covers spec indexing, path resolution, response
 shaping, `allOf` flattening, auto-pagination, deprecation handling, error hints,
 and every guardrail branch — all four deployment modes, the download allowlist
 proved exhaustively against the spec, which `.env` files are read and what they
-may set, and the packaging and startup paths — with no network access. `tests/conftest.py` isolates it from any `.env` on the
-machine, so the offline suite cannot accidentally make a live call.
+may set, and the packaging and startup paths — with no network access.
+`tests/conftest.py` isolates it from any `.env` on the machine, so the offline
+suite cannot accidentally make a live call.
 
 Coverage walks, which do hit the sandbox:
 
@@ -320,10 +323,10 @@ to 100,000, and says in `complete` whether that was all of them. Given a
 the account is. `lease_status` and `property_id` are matched against each of a
 tenant's leases, so a former home does not appear in the answer, and `Active`
 includes tenants who stayed on after a fixed term ended. Someone who moved out
-of a lease others still hold is left out, and counted in `moved_out_excluded`. Past 300
-leases it returns counts (`multi_tenant_lease_count` and friends) instead of the
-tenant-by-tenant listing, which would be too large for one tool result; filter
-by property or lease for names.
+of a lease others still hold is left out, and counted in `moved_out_excluded`.
+Past 300 leases it returns counts (`multi_tenant_lease_count` and friends)
+instead of the tenant-by-tenant listing, which would be too large for one tool
+result; filter by property or lease for names.
 
 Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) so a client can tell reads from writes without
@@ -408,8 +411,9 @@ in any account:
 {"ok": true, "count": 4500, "complete": true, "pages_followed": true, "count_only": true}
 ```
 
-It is on every list tool and on `buildium_get` for any collection, and honours `exclude_fixtures`. For totals or other figures that
-need the records themselves, past 1000 of them, narrow the query with the
+It is on every list tool, where it honours `exclude_fixtures`, and on
+`buildium_get` for any collection. For totals or other figures that need the
+records themselves, past 1000 of them, narrow the query with the
 tool's filters and `fields`, or page by hand with `limit` (up to 1000) and
 `offset`. `buildium_lease_roster` is not bound by the cap either — see above.
 
@@ -424,7 +428,8 @@ count over it becomes ambiguous.
 
 Rather than leave that to inference, list tools and `buildium_lease_roster`
 report `fixture_count` whenever records matching the fixture prefix are
-present, along with a note saying what it means. `buildium_lease_roster` also
+present (`fixture_tenants` in the roster), along with a note saying what it
+means. `buildium_lease_roster` also
 precomputes `multi_tenant_lease_count_excluding_fixtures`, and the matching
 lease ids when the roster is small enough to list. Pass
 `exclude_fixtures=true` to filter them out.

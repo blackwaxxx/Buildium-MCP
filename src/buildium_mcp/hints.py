@@ -7,8 +7,8 @@ client.py repeats them after one.
 
 from __future__ import annotations
 
-# Query params Buildium requires but does not declare. The spec marks none of
-# them required.
+# Query params Buildium requires. The spec lists them, but marks only
+# esignaturestatuses required.
 KNOWN_REQUIRED_HINTS: dict[str, str] = {
     "/v1/bills": "requires BOTH 'frompaiddate' and 'topaiddate' — the default "
                  "PaidStatus filter returns paid bills, and those need a paid-date "

@@ -45,7 +45,7 @@ class DeploymentMode(str, Enum):
     PRODUCTION_READONLY_FILES = "production-readonly-files"
     PRODUCTION_WRITE = "production-write"
 
-    # Both predicates below are written as allowlists on purpose. Phrased as
+    # What a mode may do is written as an allowlist on purpose. Phrased as
     # denylists — "is not PRODUCTION_READONLY" — adding a member here would
     # silently grant it write access, because every site that decides whether
     # to install a guard asks writes_allowed and nothing iterates this enum.
@@ -312,7 +312,7 @@ def _check_host(host: str, mode: DeploymentMode) -> None:
 
     Sandbox hosts are acceptable in every mode — pointing a production-mode
     server at the sandbox is strictly safer, not less safe. Production hosts
-    require one of the two production modes.
+    require one of the three production modes.
     """
     if host in SANDBOX_HOSTS:
         return
@@ -410,7 +410,7 @@ def load_config() -> Config:
             "BUILDIUM_CLIENT_ID and BUILDIUM_CLIENT_SECRET must both be set "
             f"(got id={_redact(client_id)}, secret={_redact(client_secret)}). "
             "Pass them in your MCP client's env block, or put them in a .env "
-            "file — see .env.example and buildium_health for the search path."
+            "file; buildium_health lists where one is looked for."
         )
 
     spec_path = paths.resolve_spec_path()

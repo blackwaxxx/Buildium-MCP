@@ -26,7 +26,7 @@ Ten curated shortcuts cover the reads that come up constantly, so routine
 questions skip the dance. Two file tools exist because Buildium's file flow
 cannot be expressed through the gateway at all.
 
-Indexing the whole 2.7MB document costs about 20ms at startup, so nothing here
+Indexing the whole 2.7MB document costs well under a tenth of a second at startup, so nothing here
 is lazy for performance reasons. `$ref` resolution *is* on demand, capped at
 depth 6 with cycle breaking, because a fully resolved schema graph is both
 enormous and circular.
@@ -109,9 +109,9 @@ file type unreachable.
 
 ## The enum fails closed
 
-`writes_allowed` and `is_production` are allowlists — `self in (SANDBOX,
-PRODUCTION_WRITE)`, not `self is not PRODUCTION_READONLY`. Phrased as denylists,
-adding a mode silently grants it write access, because every site that decides
+`writes_allowed` is an allowlist — `self in (SANDBOX, PRODUCTION_WRITE)`, not
+`self is not PRODUCTION_READONLY`. Phrased as a denylist, adding a mode silently
+grants it write access, because every site that decides
 whether to install a guard asks `writes_allowed` and nothing iterates the enum.
 That is not hypothetical: it is exactly what happened when
 `production-readonly-files` was first added, and the fix is why two tests now
@@ -137,9 +137,9 @@ Four stages that fail independently:
 | stage | produces | fails on |
 |---|---|---|
 | A | mode, paths, env files | a malformed mode value |
-| B | `Config` | missing credentials, bad host |
+| B | `Config` | missing credentials, a host that is not Buildium's, a URL that is not https |
 | C | `SpecIndex` | missing or corrupt spec |
-| D | client, fixture tracker | needs B |
+| D | client, fixture tracker | needs B; bad TLS or proxy settings |
 
 C depends on A but **not** on B, which is worth the plumbing: with no
 credentials at all, the four spec-only tools still work, so an agent can explore
@@ -173,5 +173,6 @@ does, and reports the result as incomplete if the records run out sooner.
 Without that header it infers the end from a short page, and at the record cap
 issues a `limit=1` probe to determine whether the result is *actually*
 truncated. Either way a partial answer is labelled rather than silently wrong,
-and a response that is not a list is an error rather than an empty page. Fixture exclusion is computed from server rows, not kept rows, so
-filtering cannot corrupt the offsets.
+and a response that is not a list is an error rather than an empty page.
+Fixture exclusion is computed from server rows, not kept rows, so filtering
+cannot corrupt the offsets.

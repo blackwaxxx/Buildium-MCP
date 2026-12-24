@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PY = ROOT / ".venv" / "bin" / "python"
+PY = sys.executable  # the interpreter running this; CI has no .venv
 
 # How long to wait for Buildium to finalize an uploaded file record. See the
 # comment at the poll site.

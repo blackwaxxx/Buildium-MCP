@@ -79,7 +79,7 @@ SPEC_UNDERSTATES: dict[str, dict[str, Any]] = {
 
 # Buildium caps many date-range filters at 365 days — "The time range must be
 # less than or equal to 365 days" — and says so only in the 422 body, never in
-# the spec. A trailing year is the widest window that is always accepted.
+# the spec. A trailing year fits all of them except emails, capped at 90 days.
 WINDOW_END = date.today()
 WINDOW_START = WINDOW_END - timedelta(days=364)
 EARLY_DATE = WINDOW_START.isoformat()

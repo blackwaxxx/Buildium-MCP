@@ -325,6 +325,39 @@ def test_health_does_not_claim_the_credentials_work(sandbox):
     assert "set" in text and "not verified" in text
 
 
+def test_health_lists_where_it_looked_for_a_configuration(env_file):
+    """The credentials error sends people here for the search path."""
+    env = env_file("BUILDIUM_WRITE_MODE=fixtures\n")
+    health = server.health()
+    assert health["env_files_searched"] == [env]
+    assert "Claude Desktop" in health["remedy"] and "buildium_health" in health["error"]
+
+
+def test_health_says_why_there_is_no_request_log(monkeypatch):
+    monkeypatch.setenv("BUILDIUM_CLIENT_ID", "x")
+    monkeypatch.setenv("BUILDIUM_CLIENT_SECRET", "y")
+    monkeypatch.setenv("BUILDIUM_RUN_LOG", "off")
+    runtime.reset()
+    health = server.health()
+    assert health["audit_log"] is None
+    assert "BUILDIUM_RUN_LOG" in health["audit_log_disabled_reason"]
+    assert health["checks"]["audit_log"] != "ok"
+
+
+def test_created_fixtures_has_no_log_when_logging_is_off(monkeypatch):
+    monkeypatch.setenv("BUILDIUM_CLIENT_ID", "x")
+    monkeypatch.setenv("BUILDIUM_CLIENT_SECRET", "y")
+    monkeypatch.setenv("BUILDIUM_ARTIFACT_LOG", "off")
+    runtime.reset()
+    assert server.created_fixtures()["log"] is None
+
+
+def test_the_server_reports_its_own_version():
+    from buildium_mcp import __version__
+
+    assert server.mcp.version == __version__
+
+
 # -- date limits are known before the call, and stated correctly ---------------------
 
 

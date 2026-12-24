@@ -241,6 +241,17 @@ async def test_a_roommate_who_moved_out_is_not_on_an_active_lease(buildium, filt
     assert result["moved_out_excluded"] == 1
 
 
+async def test_moved_out_excluded_counts_only_the_lease_asked_about(buildium):
+    here = {"Id": 80, "LeaseStatus": "Active",
+            "Tenants": [{"Id": 8, "Status": "Current"}, {"Id": 9, "Status": "MovedOut"}]}
+    elsewhere = {"Id": 81, "LeaseStatus": "Active", "Tenants": [{"Id": 8, "Status": "MovedOut"}]}
+    rows = [{"Id": 8, "Leases": [here, elsewhere]}, {"Id": 9, "Leases": [here]}]
+    buildium(lambda r: httpx.Response(
+        200, json=rows if r.url.path.endswith("tenants") else {"Id": 80}))
+    result = await server.lease_roster(lease_id=80)
+    assert result["moved_out_excluded"] == 1 and result["tenants_seen"] == 2
+
+
 async def test_a_past_lease_keeps_the_people_who_moved_out(buildium):
     """Everyone has moved out of a past lease; they are who was on it."""
     buildium(_roommates("Past"))
@@ -261,6 +272,11 @@ async def test_an_unknown_lease_status_is_refused(buildium, tool):
     assert "Active, Past, Future" in result["error"] and "LeaseToDate" in result["error"]
 
 
+async def test_a_refused_status_has_a_readable_type(buildium):
+    buildium(collection(1))
+    assert (await server.list_leases(lease_status="x"))["type"] == "InvalidArgument"
+
+
 async def test_lease_status_takes_several_values_in_any_case(buildium):
     requests = buildium(collection(3))
     await server.list_leases(lease_status="active, Future")
@@ -275,6 +291,19 @@ async def test_no_tool_offers_the_expired_status():
     for tool in await server.mcp.list_tools():
         described = tool.parameters.get("properties", {}).get("lease_status", {})
         assert "Expired" not in described.get("description", ""), tool.name
+
+
+# -- fixtures ---------------------------------------------------------------------
+
+
+async def test_the_fixture_note_only_offers_what_the_tool_has(buildium):
+    """buildium_get has no exclude_fixtures, and was told to pass it."""
+    rows = [{"Name": "ZZ-MCPTEST-a"}, {"Name": "Real"}]
+    buildium(lambda r: httpx.Response(200, json=rows))
+    note = (await server.get_endpoint("/v1/vendors", count_only=True))["fixture_note"]
+    assert "exclude_fixtures" not in note and "1 of these 2" in note
+    note = (await server.list_rentals(count_only=True))["fixture_note"]
+    assert "exclude_fixtures=true" in note
 
 
 # -- fields -----------------------------------------------------------------------

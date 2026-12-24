@@ -32,6 +32,7 @@ from .config import (
 )
 from .hints import KNOWN_REQUIRED_HINTS, date_range_advice
 
+
 class ReadOnlyViolation(RuntimeError):
     """A mutating request was stopped before a socket was opened.
 
@@ -372,7 +373,7 @@ class BuildiumClient:
     #             GET DownloadUrl. Expires after five minutes.
     #
     # The signed URL points at third-party storage, so the Buildium client
-    # id and secret must never be attached to it. _transfer_client below is a
+    # id and secret must never be attached to it. _transfer below uses a
     # bare client with no default headers for exactly that reason; sending
     # our credentials to a host named by an API response would leak them to
     # wherever that response pointed.

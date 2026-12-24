@@ -220,4 +220,5 @@ def resolve_log_paths() -> tuple[Path | None, Path | None, str | None]:
     else:
         artifact_log = directory / "created-records.log"
 
-    return run_log, artifact_log, None
+    reason = None if run_log else "disabled by BUILDIUM_RUN_LOG"
+    return run_log, artifact_log, reason

@@ -2733,3 +2733,9 @@ def test_every_startup_remedy_says_to_restart(monkeypatch, setup, stage):
         assert health["remedy"].lower().count("restart") == 1, "said twice"
     finally:
         rt_mod.reset()
+
+
+def test_every_name_the_guard_accepts_marks_a_fixture_on_the_way_out():
+    from buildium_mcp import guards, shaping
+
+    assert set(guards.NAME_FIELDS) <= set(shaping.NAME_FIELDS)

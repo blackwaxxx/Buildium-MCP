@@ -139,7 +139,7 @@ def get_runtime() -> Runtime:
         except Exception as exc:  # an unreadable .env, say
             raise StartupError(
                 f"Could not load configuration: {type(exc).__name__}: {exc}",
-                remedy="Check that every .env listed by buildium_health is "
+                remedy="Check that every .env under env_files_searched is "
                        "readable.",
                 stage="config",
             ) from exc
@@ -181,7 +181,8 @@ def _stage_for(message: str) -> str:
 def _remedy_for(message: str) -> str:
     if "CLIENT_ID" in message or "CLIENT_SECRET" in message:
         return (
-            "Set BUILDIUM_CLIENT_ID and BUILDIUM_CLIENT_SECRET. Pass them in your "
+            "Set BUILDIUM_CLIENT_ID and BUILDIUM_CLIENT_SECRET. In Claude Desktop, "
+            "enter them in the extension's settings. Otherwise pass them in your "
             "MCP client's env block, or put them in "
             f"{paths.config_dir() / '.env'}. Create a key in Buildium under "
             "Settings > Developer Tools (requires a Premium subscription with the "
@@ -233,6 +234,7 @@ class StartupStatus:
             "audit_log": self.run_log,
             "audit_log_disabled_reason": self.log_dir_error,
             "env_files_loaded": list(self.env_files_loaded),
+            "env_files_searched": [str(p) for p in paths.env_file_candidates()],
             "checks": self.checks,
         }
 

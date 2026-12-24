@@ -8,14 +8,16 @@ and hands off to the ordinary server entry point.
 
 It also does one translation. Claude Desktop's settings form has no dropdown,
 only on/off toggles, and asking someone to type ``production-readonly-files``
-into a text box is not "easy". So the form offers three toggles, which this
-file turns into the two environment variables the server actually reads:
+into a text box is not "easy". So the form offers toggles, which this file
+turns into the environment variables the server actually reads:
 
     Connect to production          off -> sandbox, sandbox URL
                                    on  -> production URL, and then:
     Allow changes in production      off -> production-readonly
     Allow file downloads             off/on -> ...-readonly / ...-readonly-files
                                    (writes on -> production-write, downloads implied)
+    Allow changing records this session did not create
+                                   off/on -> write mode fixtures / open
 
 Reaching production writes therefore still takes two deliberate switches. The
 server's own rule — exactly one variable selects the mode, and a production
