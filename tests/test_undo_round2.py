@@ -227,7 +227,7 @@ async def test_a_switch_that_did_not_switch_says_so(start):
         fake.records["/v1/rentals/6"].update(IsActive=False) or httpx.Response(204))
     fake.on["POST", "/v1/rentals/6/reactivationrequest"] = httpx.Response(204)
     result = await undo(await edit("/v1/rentals/6/inactivationrequest", "POST", {}))
-    assert result["matches_original"] is False
+    assert result["ok"] is False and "did not change" in result["error"]
 
 
 async def test_undos_of_different_records_wait_for_each_other(start):

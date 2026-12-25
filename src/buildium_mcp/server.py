@@ -647,7 +647,7 @@ async def _write(
             changes.left_no_trace(rt.index, change)):
         problem = ("Buildium answered that this was done, but the record reads the same as "
                    "before. It sometimes drops an edit that follows another closely. Look at "
-                   "the record, and send the edit again if it is not there.")
+                   "the record before relying on it.")
     return reply, {"id": change_id, **_undo_outlook(rt, change),
                    **({"warning": problem} if problem else {})}
 
@@ -911,28 +911,53 @@ async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
 
     switch = plan.path.endswith("activationrequest")
 
+    def is_back(state: Any) -> bool:
+        if switch:
+            return state.get("IsActive") == before.get("IsActive")
+        return not changes.edited_differences(rt.index, change, state, before)
+
+    # What a second try could bring back. Not a field the undo knows it cannot.
+    lost = {name.split(".")[0].split("[")[0].split(" ")[0] for name in plan.not_restorable}
+    worth_it = now is not None and not is_back(now) and (switch or edit and any(
+        re.split(r"[.\[]", d["field"])[0] not in lost for d in out["restores"]))
+
     def ignored(done: dict[str, Any]) -> bool:
         """Buildium took it, and the record is as it was a moment ago."""
         after = done.get("after")
-        if done["result"] != changes.DONE or after is None or now is None:
+        if not worth_it or done["result"] != changes.DONE or after is None:
             return False
         if switch:
-            return after.get("IsActive") == now.get("IsActive")
-        return (edit and not changes.edited_differences(rt.index, change, now, after)
-                and bool(changes.edited_differences(rt.index, change, after, before)))
+            return not is_back(after)
+        return not changes.edited_differences(rt.index, change, now, after)
 
     for attempt in range(1 + UNDO_RETRIES):
         if attempt:
             await asyncio.sleep(UNDO_RETRY_S)
-        reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
-                                   upload=upload, undoes=change_id, expected=now)
+        try:
+            reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
+                                       upload=upload, undoes=change_id, expected=now)
+        except (BuildiumError, NotRecorded, CannotUndo) as exc:
+            if not attempt:
+                raise
+            # The try before was accepted and not made. This one may have worked
+            # without saying so, or that one after all.
+            state = await _read_state(rt, change["state_path"], change.get("after_query")
+                                      or change.get("state_query") or {})
+            if state is None or not is_back(state):
+                exc.args = (f"Buildium accepted this undo and did not make it, and then: {exc}",)
+                raise
+            worked = (getattr(exc, "change", None) or made)["id"]
+            rt.changes.finish(worked, {"result": changes.DONE, "after": state})
+            out.update(applied=True, change={"id": worked, "undo": "available"},
+                       matches_original=True)
+            return out
         done = rt.changes.get(made["id"])
         if not ignored(done):
             break
+        rt.changes.finish(made["id"], {"result": changes.IGNORED})
     else:
-        out.setdefault("notes", []).append(
-            f"Buildium accepted this {1 + UNDO_RETRIES} times and the record did not change. "
-            "Try again later, or put it back in Buildium itself.")
+        raise CannotUndo(f"Buildium accepted this {1 + UNDO_RETRIES} times and the record did "
+                         "not change. Try again later, or put it back in Buildium itself.")
     if done["result"] != changes.DONE:
         return {**_err(rt.client.not_json(plan.path, reply.status, plan.method)),
                 "change": {"id": made["id"], "result": done["result"]}}

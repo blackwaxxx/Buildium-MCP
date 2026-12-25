@@ -38,6 +38,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 DONE, FAILED, UNKNOWN = "done", "failed", "unknown"
+IGNORED = "ignored"  # answered as done, and not made
 
 
 class NotRecorded(RuntimeError):
@@ -785,6 +786,9 @@ def plan_undo(index: SpecIndex, change: dict[str, Any], now: Any = None) -> Plan
     if change["result"] == FAILED:
         raise CannotUndo("This change was refused or never reached Buildium, so there is "
                          "nothing to undo.")
+    if change["result"] == IGNORED:
+        raise CannotUndo("Buildium answered this and did not make the change, so there is "
+                         "nothing to undo.")
     last = path.rpartition("/")[2]
 
     if method == "POST":
@@ -849,7 +853,8 @@ def _plan_edit(index: SpecIndex, change: dict[str, Any], now: Any) -> Plan:
     if change["path"].endswith("/sharing"):
         # Every kind of file's settings are shown, mirroring each other, and only
         # this file's own are taken: what the change named.
-        body = {k: v for k, v in body.items() if isinstance(sent, dict) and k in sent}
+        named = {str(k).lower() for k, v in sent.items() if v} if isinstance(sent, dict) else ()
+        body = {k: v for k, v in body.items() if k.lower() in named}
     renewed = _drop_dead_ids(settled, current) != settled and "/customfields/definitions/" in change["path"]
     if change["method"] == "PATCH":
         # A PATCH touches only what it names, and so does its reverse.
@@ -911,16 +916,57 @@ def hidden_fields(index: SpecIndex, change: dict[str, Any]) -> list[str]:
 
 
 def left_no_trace(index: SpecIndex, change: dict[str, Any]) -> bool:
-    """Whether an edit asked for something new and the record reads as before."""
+    """Whether a change asked for something and the record surely reads without it.
+
+    Silent whenever there is another explanation: a field no reading shows, a
+    value written another way. Doubting an edit that worked gets it made twice.
+    """
     before, after, sent = (change.get(k) for k in ("before", "after", "body"))
-    if before is None or after is None or not isinstance(sent, dict) or (
-            edited_differences(index, change, before, after)):
+    if before is None or after is None:
         return False
-    had = view(index, change, before, as_shown=True)
-    had = {str(k).lower(): v for k, v in had.items()} if isinstance(had, dict) else {}
-    return any(str(k).lower() in had and had[str(k).lower()] != v
-               and not (v in _EMPTY and had[str(k).lower()] in _EMPTY)
-               for k, v in sent.items())
+    if change["path"].endswith("activationrequest"):
+        wanted = change["path"].endswith("/reactivationrequest")
+        return isinstance(after, dict) and after.get("IsActive") is (not wanted)
+    if edited_differences(index, change, before, after):
+        return False
+    if is_upsert(change["path"]):
+        now = {row.get("DefinitionId"): row.get("RawValue") for row in after}
+        return any(_asks_for_more(row.get("RawValue"), now.get(row.get("DefinitionId")))
+                   for row in sent or [] if isinstance(row, dict))
+    if not isinstance(sent, dict):
+        return False
+    hidden = {_top(name).lower() for name in hidden_fields(index, change)}
+    if any(str(k).lower() in hidden and v not in _EMPTY for k, v in sent.items()):
+        return False
+    return _asks_for_more(sent, view(index, change, after, as_shown=True))
+
+
+def _asks_for_more(sent: Any, seen: Any) -> bool:
+    """Whether `sent` holds a value that `seen` has a place for and plainly lacks."""
+    if isinstance(sent, dict) and isinstance(seen, dict):
+        places = {str(k).lower(): v for k, v in seen.items()}
+        return any(_asks_for_more(v, places[str(k).lower()]) for k, v in sent.items()
+                   if str(k) != "Id" and str(k).lower() in places)
+    if isinstance(sent, list) and isinstance(seen, list):
+        return len(sent) != len(seen) or any(map(_asks_for_more, sent, seen))
+    if isinstance(sent, (dict, list)) or isinstance(seen, (dict, list)):
+        return False
+    if sent in _EMPTY or seen in _EMPTY:
+        return not (sent in _EMPTY and seen in _EMPTY)
+    return not _MASKED.search(str(seen)) and _plainly(sent) != _plainly(seen)
+
+
+def _plainly(value: Any) -> Any:
+    """A value without the ways there are to write it: 2 and "2", a day and its
+    midnight, "One Bed" and "OneBed"."""
+    text = str(value).strip().lower()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    if re.match(r"\d{4}-\d\d-\d\d", text):
+        return text[:10]
+    return re.sub(r"\W", "", text)
 
 
 def strangers(index: SpecIndex, change: dict[str, Any], now: Any) -> list[str]:

@@ -236,8 +236,7 @@ async def test_an_undo_buildium_keeps_ignoring_says_so(start):
     made = await edit(GROUP, body={"Name": "new"})
     forgetful(fake, times=99)
     result = await undo(made)
-    assert result["matches_original"] is False
-    assert any("did not change" in note for note in result["notes"])
+    assert result["ok"] is False and "did not change" in result["error"]
     assert len(fake.sent("PUT")) == 4, "the edit, the undo, and two more tries"
 
 
