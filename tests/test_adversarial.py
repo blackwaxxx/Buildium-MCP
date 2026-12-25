@@ -452,7 +452,8 @@ async def test_every_record_a_create_returns_is_ours(start):
     await server.call_endpoint("POST", "/v1/leases/5/charges", body={})
     assert server.created_fixtures()["created"] == {"/v1/leases/5/charges": ["7", "8"]}
     result = await server.call_endpoint("PUT", "/v1/leases/5/charges/7", body={})
-    assert result["ok"] is True and len(sent) == 2
+    assert result["ok"] is True
+    assert [r.method for r in sent if r.method != "GET"] == ["POST", "PUT"]
 
 
 async def test_a_part_of_our_record_is_refused_for_the_real_reason(start):

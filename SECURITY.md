@@ -42,6 +42,11 @@ one. Expect an acknowledgement within a few days.
   or, off the sandbox, a create under one (a `POST` whose path names it).
 - A `.env` file setting anything other than a `BUILDIUM_*` variable, or being
   read from anywhere other than the three locations listed in the README.
+- A write reaching Buildium before what it replaces is in `changes.log`, unless
+  `BUILDIUM_CHANGE_LOG` is off.
+- An undo that does what the write mode would refuse as an ordinary write, that is
+  sent without `confirm=true` or in another account, or that uploads a file from
+  anywhere but the folder of deleted ones.
 - A blank or missing fixture prefix letting a `fixtures`-mode create through.
 
 ## What is not
@@ -50,6 +55,22 @@ one. Expect an acknowledgement within a few days.
   protection there is `BUILDIUM_WRITE_MODE=fixtures`, which is the default.
 - Vulnerabilities in the Buildium API itself — report those to Buildium.
 - The bundled OpenAPI document being out of date. Use `BUILDIUM_SPEC_PATH`.
+
+## What is kept on this machine
+
+In the state directory, readable by its owner only:
+
+- `run.log`: every request, with the body of each write.
+- `changes.log`: every changed record **in full**, before and after, so that it can be
+  put back. That includes names, contact details and whole bank account and routing
+  numbers. Tool results show those numbers masked but for the last four digits; the
+  file does not.
+- `deleted-files/`: a copy of each file or image deleted through this server.
+
+Nothing removes them. To clear them, stop the server and delete them; changes made
+until then can no longer be undone. `BUILDIUM_CHANGE_LOG=off` keeps neither
+`changes.log` nor the copies. Buildium credentials and signed file URLs are in none of
+them.
 
 ## Known design limits
 

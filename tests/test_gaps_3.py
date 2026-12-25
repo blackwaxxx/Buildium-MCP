@@ -154,7 +154,8 @@ async def test_an_update_keeps_the_record_identifiable(
     sent = start(production=production)
     runtime.get_runtime().tracker.record(path.rpartition("/")[0], 9)
     result = await server.call_endpoint(method, path, body=body)
-    assert result["ok"] is allowed and len(sent) == int(allowed), result
+    writes = [r for r in sent if r.method != "GET"]
+    assert result["ok"] is allowed and len(writes) == int(allowed), result
 
 
 # -- notes ---------------------------------------------------------------------------------------

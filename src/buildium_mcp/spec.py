@@ -431,13 +431,10 @@ class SpecIndex:
     def unknown_field(self, ep: Endpoint, body: Any) -> str | None:
         """The first thing in `body` this endpoint's schema does not have, as a
         path like 'Tenants[0].Nickname', or None. Case matters."""
-        op = self.spec["paths"][ep.path][ep.method]
-        content = self._follow(op.get("requestBody") or {}).get("content") or {}
-        media = content.get("application/json") or next(iter(content.values()), {})
-        pending: list[tuple[str, Any, Any]] = [("", body, media.get("schema") or {})]
+        pending: list[tuple[str, Any, Any]] = [("", body, self.body_schema(ep))]
         while pending:
             where, value, schema = pending.pop()
-            properties, items, is_open = self._shape(schema)
+            properties, items, is_open = self.shape(schema)
             if isinstance(value, dict):
                 for key, child in value.items():
                     path = f"{where}.{key}" if where else str(key)
@@ -451,7 +448,60 @@ class SpecIndex:
                 pending.extend((f"{where}[{i}]", v, items) for i, v in enumerate(value))
         return None
 
-    def _shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
+    def body_schema(self, ep: Endpoint) -> Any:
+        """The schema of this endpoint's request body, unresolved."""
+        op = self.spec["paths"][ep.path][ep.method]
+        content = self._follow(op.get("requestBody") or {}).get("content") or {}
+        media = content.get("application/json") or next(iter(content.values()), {})
+        return media.get("schema") or {}
+
+    def reply_schema(self, ep: Endpoint) -> Any:
+        """The schema of what this endpoint answers with, unresolved."""
+        replies = self.spec["paths"][ep.path][ep.method].get("responses") or {}
+        for status, reply in replies.items():
+            if str(status).startswith("2"):
+                content = self._follow(reply).get("content") or {}
+                media = content.get("application/json") or next(iter(content.values()), {})
+                return media.get("schema") or {}
+        return {}
+
+    def kind(self, schema: Any) -> str | None:
+        """The JSON type of a schema node: "integer", "string" and so on."""
+        node = self._follow(schema) if isinstance(schema, dict) else {}
+        for part in (node, *(node.get("allOf") or [])):
+            found = self._follow(part).get("type")
+            if found:
+                return found
+        return None
+
+    def values(self, schema: Any) -> list[Any]:
+        """The values a schema node lists, if it does."""
+        node = self._follow(schema) if isinstance(schema, dict) else {}
+        for part in (node, *(node.get("allOf") or [])):
+            found = self._follow(part).get("enum")
+            if found:
+                return found
+        return []
+
+    def requires(self, schema: Any, field: str) -> bool:
+        """Whether a body must have this field, given as 'Lines[0].Amount'."""
+        required = False
+        for part in re.findall(r"[^.\[\]]+", field):
+            properties, items, _open = self.shape(schema)
+            if part.isdigit():
+                schema, required = items, False
+                continue
+            names, pending = set(), [schema]
+            while pending:
+                node = pending.pop()
+                node = self._follow(node) if isinstance(node, dict) else {}
+                names.update(node.get("required") or [])
+                pending.extend(node.get("allOf") or [])
+            required = part in names
+            schema = properties.get(part)
+        return required
+
+    def shape(self, schema: Any) -> tuple[dict[str, Any], Any, bool]:
         """(properties, item schema, whether undescribed keys are expected)."""
         properties: dict[str, Any] = {}
         items = None

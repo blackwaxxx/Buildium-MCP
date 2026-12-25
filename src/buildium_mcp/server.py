@@ -11,6 +11,7 @@ alongside others; bare names like `health` would collide.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
@@ -23,9 +24,10 @@ from typing import Annotated, Any
 from fastmcp import FastMCP
 from pydantic import Field
 
-from . import __version__, paths
+from . import __version__, changes, paths
 from .banner import configure_logging, emit_banner
-from .client import BuildiumError, Scan
+from .changes import CannotUndo, NotRecorded
+from .client import BuildiumError, Response, Scan
 from .config import is_download_request_path, is_upload_request_path
 from .guards import GuardViolation, check_write
 from .hints import query_note
@@ -75,7 +77,7 @@ def _tool_failed(name: str, exc: Exception) -> dict[str, Any]:
     except StartupError:
         pass
     advice = (" If this was a write, check whether it happened before trying it again."
-              if name in ("call_endpoint", "upload_file") else "")
+              if name in ("call_endpoint", "upload_file", "undo_change") else "")
     return {"ok": False, "error": f"The tool failed: {text}.{advice}",
             "type": type(exc).__name__}
 
@@ -181,12 +183,15 @@ def _lease_statuses(value: str | None) -> list[str]:
 def _err(exc: Exception) -> dict[str, Any]:
     """Return errors as data. Raising gives the model a stack trace; this gives
     it something it can act on."""
-    return {
+    out = {
         "ok": False,
         "error": str(exc),
         "type": type(exc).__name__,
         "status": getattr(exc, "status", None),
     }
+    if getattr(exc, "change", None):
+        out["change"] = exc.change
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +345,10 @@ async def call_endpoint(
     an existing record, such as a lease renewal. Also refused off the sandbox:
     fields the endpoint does not declare, and anything that would message real
     people.
+
+    Every write is recorded with what it replaced. `change` in the result has
+    its ID, and says whether buildium_undo_change can reverse it. Most creates
+    cannot be: Buildium's API has no delete for them.
     """
     return await _call(get_runtime(), method, path, query, body, fields,
                        confirm=confirm, all_pages=all_pages, count_only=count_only)
@@ -367,6 +376,14 @@ async def _call(
             "did_you_mean": [e.brief() for e in rt.index.search(path, limit=5)],
         }
     endpoint, request_path = resolved
+
+    if method.upper() == "PATCH" and isinstance(body, list):
+        body = changes.plain_patch(body)
+        if body is None:
+            return _err(InvalidArgument(
+                "Give the fields to change as an object, such as {\"Memo\": \"new\"}. It is sent "
+                "as the JSON Patch Buildium wants. Of operations, only adding, replacing and "
+                "removing a whole field can be checked and recorded."))
 
     # Guards and tracking operate on the concrete path — the templated spec path
     # has no record ID in it, so ownership could never be established from it.
@@ -419,22 +436,21 @@ async def _send(
             out["total_count"] = scan.total
         return _with_data(out, scan.records, fields)
 
+    change = None
     try:
-        resp = await rt.client.request(method, request_path, query=query, body=body)
-    except BuildiumError as exc:
+        if method == "GET" or is_download_request_path(request_path):
+            resp = await rt.client.request(method, request_path, query=query, body=body)
+        else:
+            async with rt.changes.lock(request_path):
+                resp, change = await _write(rt, method, request_path, query, body)
+    except (BuildiumError, NotRecorded) as exc:
         return _err(exc)
-
-    # Remember anything we created so updates/deletes on it are permitted later.
-    # Some creates, a lease charge among them, are answered with a list.
-    if method == "POST":
-        for made in resp.data if isinstance(resp.data, list) else [resp.data]:
-            if isinstance(made, dict):
-                rt.tracker.record(request_path, made.get("Id"), body)
 
     # A web page is no answer to anything. Other text is not one to a read; to a
     # write it is a reply that could not be parsed, and the write happened.
     if isinstance(resp.data, str) and (method == "GET" or resp.data.lstrip().startswith("<")):
-        return _err(rt.client.not_json(request_path, resp.status, method))
+        return {**_err(rt.client.not_json(request_path, resp.status, method)),
+                **({"change": change} if change else {})}
 
     # A list is one page of a collection. Say so, or 50 of 240 leases reads as
     # all of them.
@@ -447,7 +463,10 @@ async def _send(
             page = _list_result(resp.data, everything, 0, fields, total=everything)
         return {"ok": True, "status": resp.status, **page}
 
-    return _with_data({"ok": True, "status": resp.status}, resp.data, fields)
+    out = {"ok": True, "status": resp.status}
+    if change:
+        out["change"] = change
+    return _with_data(out, resp.data, fields)
 
 
 # What Buildium returns when a request names no limit.
@@ -464,6 +483,565 @@ def created_fixtures() -> dict[str, Any]:
     rt = get_runtime()
     log = rt.config.artifact_log
     return {"ok": True, "created": rt.tracker.summary(), "log": str(log) if log else None}
+
+
+# ---------------------------------------------------------------------------
+# Changes — what each write replaced, and putting it back
+# ---------------------------------------------------------------------------
+
+
+# In the sandbox, one edit in ten that came within a second or so of another to the
+# same record was answered with a 200 and dropped.
+UNDO_RETRIES = 2
+UNDO_RETRY_S = 2.0
+
+
+async def _read_state(rt: Runtime, path: str, query: dict[str, Any]) -> Any:
+    """A record as it is now, whole, or None if there is none."""
+    resolved = rt.index.resolve_path("GET", path)
+    try:
+        if resolved and rt.index.shape(rt.index.reply_schema(resolved[0]))[1] is not None:
+            # A list comes fifty at a time unless its pages are followed.
+            scan = await rt.client.scan(path, query, max_records=MAX_SCAN_RECORDS,
+                                        pages="offset" in resolved[0].query_params)
+            if not scan.complete:
+                raise BuildiumError(f"GET {path} could not be read in full: "
+                                    f"{scan.stopped or 'it changed during the read'}.")
+            return scan.records
+        resp = await rt.client.request("GET", path, query=query)
+    except BuildiumError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if isinstance(resp.data, str):
+        raise rt.client.not_json(path, resp.status)
+    if isinstance(resp.data, dict) and path.endswith("/meterreadings/summary"):
+        return changes.readings_of(resp.data, query.get("readingdate"))
+    if isinstance(resp.data, dict) and re.search(r"/inventoryasset/\d+$", path):
+        return await _with_owner(rt, resp.data)
+    return resp.data
+
+
+async def _with_owner(rt: Runtime, asset: dict[str, Any]) -> dict[str, Any]:
+    """An asset, with whose it is as a request says it. A reading has only the
+    property's ID, which does not say whether that is a rental's."""
+    if asset.get("EntityId") or not asset.get("PropertyId"):
+        return asset
+    try:
+        await rt.client.request("GET", f"/v1/rentals/{asset['PropertyId']}")
+        kind = "Rental"
+    except BuildiumError as exc:
+        if exc.status != 404:
+            return asset
+        kind = "Association"
+    return {**asset, "EntityType": kind, "EntityId": asset["PropertyId"]}
+
+
+async def _keep_file(rt: Runtime, path: str, record: Any) -> str | None:
+    """Copy a file that is about to be deleted. None if it is only a link."""
+    if isinstance(record, dict) and record.get("Provider") in ("YouTube", "Vimeo"):
+        return None
+    for ending in ("downloadrequest", "downloadrequests"):
+        request = f"{path}/{ending}"
+        if rt.index.resolve_path("POST", request):
+            data, _type = await rt.client.download_file(request)
+            return changes.keep_file(record, data)
+    raise BuildiumError(f"Buildium has no way to download {path}, to keep a copy.")
+
+
+async def _write(
+    rt: Runtime, method: str, path: str, query: dict[str, Any], body: Any, *,
+    upload: tuple[bytes, str] | None = None, undoes: str | None = None,
+    expected: Any = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Send one write, recorded on both sides. The caller holds the record's lock.
+
+    Returns the reply and what to say about the change. `upload` is a file's
+    bytes and name; then `body` is its metadata, and the reply a dict. An undo
+    passes the record it looked at as `expected`, and is not sent if somebody
+    has changed it in the meantime.
+    """
+    async def send() -> Any:
+        if upload is not None:
+            return await rt.client.upload_file(path, body, *upload)
+        return await rt.client.request(method, path, query=query, body=body)
+
+    log = rt.changes
+    log.ensure_usable()
+    if log.off:
+        reply = await send()
+        _remember(rt, method, path, body, reply)
+        return reply, {"undo": "not recorded, because BUILDIUM_CHANGE_LOG is off"}
+
+    entry: dict[str, Any] = {"method": method, "path": path, "query": query, "body": body}
+    if undoes:
+        entry["undoes"] = undoes
+    state = changes.state_path(rt.index, method, path)
+    state_query = changes.state_query(method, path, query, body)
+    # Readings given another day.
+    after_query = changes.state_query(method, path, {}, body)
+    moved_to = after_query if after_query != state_query else {}
+    if state:
+        try:
+            before = await _read_state(rt, state, state_query)
+            if moved_to and await _read_state(rt, state, moved_to) is not None:
+                raise BuildiumError(
+                    f"{moved_to['readingdate']} already has readings, which this would replace. "
+                    "Change that day's instead.")
+            if before is None and not changes.may_be_absent(method, path):
+                raise BuildiumError(f"GET {state} found nothing.", status=404)
+            if expected is not None:
+                _refuse_if_changed(changes.edited_differences(
+                    rt.index, {"method": method, "path": path, "state_path": state,
+                               "body": body}, expected, before))
+            if method == "DELETE" and changes.is_stored_file(path):
+                entry["saved_file"] = await _keep_file(rt, path, before)
+        except (BuildiumError, OSError) as exc:
+            raise NotRecorded(
+                f"Not sent: what {method} {path} would replace could not be read or kept "
+                f"first, so it could not be undone. {exc}",
+                status=getattr(exc, "status", None)) from exc
+        entry.update(state_path=state, state_query=state_query, before=before)
+
+    change_id = log.begin(entry)
+    try:
+        reply = await send()
+    except BuildiumError as exc:
+        result = changes.UNKNOWN if exc.uncertain else changes.FAILED
+        problem = log.finish(change_id, {"result": result, "status": exc.status,
+                                         "error": str(exc),
+                                         **({"physical_file_name": exc.physical_file_name}
+                                            if exc.physical_file_name else {})})
+        if exc.uncertain or problem:
+            exc.change = {"id": change_id, "result": result,
+                          **({"warning": problem} if problem else {})}
+        if entry.get("saved_file") and not exc.uncertain:
+            changes.drop_file(entry["saved_file"])
+        raise
+    except BaseException:  # cancelled, say, with the request already out
+        log.finish(change_id, {"result": changes.UNKNOWN})
+        raise
+
+    # At once, before anything else can go wrong: Buildium has answered, and for
+    # a create this is the only place the new ID exists.
+    _remember(rt, method, path, body, reply)
+    outcome = _outcome(rt, method, path, body, reply)
+    if moved_to:
+        outcome["after_query"] = moved_to
+    problem = log.finish(change_id, outcome)
+    look = outcome.get("created_path") or (state if method != "DELETE" else None)
+    if look and rt.index.resolve_path("GET", look):
+        # Read back, not taken from the reply: an undo compares the record with
+        # this, and the two must have been read the same way.
+        try:
+            after = await _read_state(rt, look, moved_to or state_query)
+            seen = {"after": after} if after is not None else {
+                "after_error": f"GET {look} found nothing right after the change."}
+        except BuildiumError as exc:
+            seen = {"after_error": str(exc)}
+        problem = log.finish(change_id, seen) or problem
+        outcome.update(seen)
+    change = {"id": change_id, "host": rt.config.host, "account": log.account,
+              **entry, **outcome}
+    if not undoes and not problem and outcome["result"] == changes.DONE and (
+            changes.left_no_trace(rt.index, change)):
+        problem = ("Buildium answered that this was done, but the record reads the same as "
+                   "before. It sometimes drops an edit that follows another closely. Look at "
+                   "the record before relying on it.")
+    return reply, {"id": change_id, **_undo_outlook(rt, change),
+                   **({"warning": problem} if problem else {})}
+
+
+def _remember(rt: Runtime, method: str, path: str, body: Any, reply: Any) -> None:
+    """Note anything created, so updates and deletes on it are permitted later.
+    Some creates, a lease charge among them, are answered with a list."""
+    if method != "POST" or not isinstance(reply, Response):
+        return
+    for made in reply.data if isinstance(reply.data, list) else [reply.data]:
+        if isinstance(made, dict):
+            rt.tracker.record(path, made.get("Id"), body)
+
+
+def _outcome(rt: Runtime, method: str, path: str, body: Any, reply: Any) -> dict[str, Any]:
+    """What to record about a write as soon as it is answered."""
+    if not isinstance(reply, Response):
+        return {"result": changes.DONE, "status": reply.get("storage_status"),
+                "physical_file_name": reply.get("physical_file_name")}
+    data = reply.data
+    out: dict[str, Any] = {"result": changes.DONE, "status": reply.status}
+    if isinstance(data, str) and data.lstrip().startswith("<"):
+        out["result"] = changes.UNKNOWN
+    if path.endswith("/uploads"):
+        # The rest of a ticket is a signed URL, which is a credential.
+        if isinstance(data, dict):
+            out["physical_file_name"] = data.get("PhysicalFileName")
+    elif method == "POST":
+        out["after"] = data
+        created = changes.created_path(rt.index, path, body, data)
+        if created:
+            out["created_path"] = created
+    return out
+
+
+def _refuse_if_changed(later: list[tuple[str, Any, Any]], by: str | None = None) -> None:
+    if later:
+        fields = ", ".join(f for f, _a, _b in later[:8])
+        raise CannotUndo(
+            f"The record has been changed since: {fields}. Undoing would discard that too. "
+            + (f"This server made a later change to it, {by}: undo that one first, or "
+               if by else "") +
+            "buildium_list_changes with this change_id shows the old values, to put back "
+            "the ones you want with an ordinary edit.")
+
+
+def _later_change(rt: Runtime, change: dict[str, Any]) -> str | None:
+    """The newest change to the same record that still stands."""
+    recorded, _unreadable = rt.changes.read()
+    ids = [c["id"] for c in recorded]
+    for c in reversed(recorded[ids.index(change["id"]) + 1:]):
+        if (c["path"] == change["path"] and c["result"] == changes.DONE
+                and not c.get("undone_by") and not c.get("undoes")):
+            return c["id"]
+    return None
+
+
+def _wrong_account(rt: Runtime, change: dict[str, Any]) -> str | None:
+    if change["host"] != rt.config.host:
+        return (f"This change was made on {change['host']}, and this server is now connected "
+                f"to {rt.config.host}.")
+    if change["account"] != rt.changes.account:
+        return ("This change was made with a different Buildium client ID, so it may be "
+                "another account's record. Connect with that one to undo it.")
+    return None
+
+
+def _undo_outlook(rt: Runtime, change: dict[str, Any]) -> dict[str, Any]:
+    """Whether a change can be undone, for the result of making it."""
+    if change.get("undone_by"):
+        return {"undo": f"already undone, by {change['undone_by']}"}
+    elsewhere = _wrong_account(rt, change)
+    if elsewhere:
+        return {"undo": f"not available: {elsewhere}"}
+    try:
+        _refuse_second_recreation(change)
+        plan = changes.plan_undo(rt.index, change)
+    except CannotUndo as exc:
+        return {"undo": f"not available: {exc}"}
+    out: dict[str, Any] = {"undo": "available"}
+    if plan.not_restorable:
+        out["not_restorable"] = plan.not_restorable
+    return out
+
+
+@mcp.tool(name="buildium_list_changes", annotations=LOCAL_ONLY)
+@_guarded
+def list_changes(
+    change_id: Annotated[str | None, Field(description="One change, with the record before and after it. Omit for the list.")] = None,
+    limit: Annotated[int, Field(ge=1, le=500, description="Most changes to list.")] = 20,
+    since: Annotated[str | None, Field(description="Only changes made on or after this date, written 2026-12-24.")] = None,
+) -> dict[str, Any]:
+    """List the changes this server has made in Buildium, newest first: what was
+    sent, whether it worked, and whether it can be undone.
+
+    Covers earlier sessions too. A result of "unknown" means Buildium never
+    answered properly, so the change may or may not have happened. Reads only
+    the log on this machine; edits made in Buildium itself are not in it.
+    """
+    rt = get_runtime()
+    try:
+        _log_or_refuse(rt)
+        if change_id:
+            return {"ok": True, "change": _detail(rt, rt.changes.get(change_id))}
+    except (CannotUndo, NotRecorded) as exc:
+        return _err(exc)
+    if since and not re.fullmatch(r"\d{4}-\d\d-\d\d", since):
+        return _err(InvalidArgument(f"{since!r} is not a date. Write it like 2026-12-24."))
+    recorded, unreadable = rt.changes.read()
+    # Days as they were here, not in the log's UTC.
+    recorded = [c for c in recorded if not since or changes.local_day(c["ts"]) >= since]
+    rows = [{"id": c["id"], "when": c["ts"], "host": c["host"],
+             "what": f"{c['method']} {c['path']}",
+             "name": changes.name_of(c.get("before")) or changes.name_of(c.get("body")),
+             "result": c["result"], **_changed_fields(rt, c), **_undo_outlook(rt, c),
+             **{k: c[k] for k in ("undoes", "undone_by") if c.get(k)}}
+            for c in reversed(recorded[-limit:])]
+    out = {"ok": True, "total": len(recorded), "changes": rows, "log": str(rt.changes.path)}
+    if unreadable:
+        out["unreadable_lines"] = unreadable
+    return out
+
+
+def _log_or_refuse(rt: Runtime) -> None:
+    if rt.changes.off:
+        raise CannotUndo("BUILDIUM_CHANGE_LOG is off, so changes are not recorded.")
+    rt.changes.ensure_usable()
+
+
+def _changed_fields(rt: Runtime, change: dict[str, Any]) -> dict[str, list[str]]:
+    """The names of the fields an edit changed, if it was read before and after."""
+    if change.get("before") is None or change.get("after") is None:
+        return {}
+    found = changes.edited_differences(rt.index, change, change["before"], change["after"])
+    return {"changed": [name for name, _a, _b in found][:12]}
+
+
+def _detail(rt: Runtime, change: dict[str, Any]) -> dict[str, Any]:
+    out = {**changes.presentable(change), **_undo_outlook(rt, change)}
+    del out["account"]  # a fingerprint; `host` is what means something
+    if change.get("saved_file"):
+        out["saved_file"] = str(paths.deleted_files_dir() / change["saved_file"])
+    if change.get("before") is not None and change.get("after") is not None:
+        out["changed"] = _listed(change, changes.differences(
+            change["before"], change["after"]), "before", "after")
+    return out
+
+
+def _listed(change: dict[str, Any], found: list[tuple[str, Any, Any]], first: str,
+            second: str) -> list[dict[str, Any]]:
+    """Differences in what `change` was made to, for a result."""
+    bank = "/bankaccounts" in change["path"]
+    out = []
+    for name, a, b in found:
+        leaf = re.split(r"[.\[\]]+", name)[-1]
+        out.append({"field": name, first: changes.presentable(a, leaf, bank),
+                    second: changes.presentable(b, leaf, bank)})
+    return out
+
+
+@mcp.tool(name="buildium_undo_change", annotations=WRITE_CAPABLE)
+@_guarded
+async def undo_change(
+    change_id: Annotated[str, Field(description="The change's ID, from buildium_list_changes or the `change` in a write's result.")],
+    confirm: Annotated[bool, Field(description="False shows what undoing would do and sends nothing. True does it.")] = False,
+) -> dict[str, Any]:
+    """Undo one change this server made, by putting back what it replaced.
+
+    Call it without confirm first and show the user what it would restore. An
+    edit is undone by writing the old values, a create by deleting the record
+    where Buildium allows that, a delete by creating the record again under a
+    new ID.
+
+    Refused if the record has changed since, because undoing would discard that
+    too, and if the change was made in another Buildium account. The same write
+    guardrails apply as to any write, and an undo is itself recorded and can be
+    undone.
+    """
+    rt = get_runtime()
+    try:
+        _log_or_refuse(rt)
+        if not confirm:
+            return await _undo(rt, change_id, confirm)
+        path = rt.changes.get(change_id)["path"]
+        async with rt.changes.lock(path):
+            async with rt.changes.sole_undo():
+                return await _undo(rt, change_id, confirm)
+    except (CannotUndo, GuardViolation, NotRecorded, BuildiumError) as exc:
+        return _err(exc)
+
+
+def _refuse_second_recreation(change: dict[str, Any]) -> None:
+    """A deleted record comes back under a new ID, so nothing at the old address
+    says that it has. Only the log does."""
+    if change["method"] != "DELETE" or not changes.returns_elsewhere(change["path"]):
+        return
+    if change.get("gone_again_by"):
+        raise CannotUndo("The record was brought back and then deleted again, by "
+                         f"{change['gone_again_by']}. Undo that one.")
+    if change.get("undo_unanswered"):
+        raise CannotUndo(f"An earlier undo, {change['undo_unanswered']}, never got an answer, so "
+                         "the record may be back under a new ID. Look for it in Buildium. If it "
+                         "is not there, create it again from what is under `before`.")
+
+
+def _undone(change: dict[str, Any]) -> str:
+    return (f"This change was already undone, by {change['undone_by']}. Undo that one to bring "
+            "it back.")
+
+
+async def _undo(rt: Runtime, change_id: str, confirm: bool) -> dict[str, Any]:
+    change = rt.changes.get(change_id)
+    elsewhere = _wrong_account(rt, change)
+    if elsewhere:
+        raise CannotUndo(elsewhere)
+    # For an edit, the record itself says whether the undo took. Nothing does for a
+    # record made again under another ID.
+    if change.get("undone_by") and (
+            change["method"] == "DELETE" or not change.get("state_path")):
+        raise CannotUndo(_undone(change))
+    _refuse_second_recreation(change)
+
+    changes.plan_undo(rt.index, change)  # the reason it cannot be, before any request
+    now, notes = await _state_to_undo(rt, change)
+    plan = changes.plan_undo(rt.index, change, now)
+    if plan.find_upload is not None:
+        plan.path = await _find_upload(rt, plan.path, plan.find_upload)
+    upload = None
+    if plan.saved_file:
+        upload = changes.kept_file(plan.saved_file)
+        plan.body = {**(plan.body or {}), "FileName": upload[1]}
+
+    resolved = rt.index.resolve_path(plan.method, plan.path)
+    if resolved is None:
+        raise CannotUndo(f"Buildium has no {plan.method} for {plan.path}.")
+    check_write(plan.method, plan.path, plan.body, rt.tracker, confirm=True,
+                declared_names=rt.index.name_fields(resolved[0]),
+                unknown_field=rt.index.unknown_field(resolved[0], plan.body))
+
+    before = change.get("before")
+    edit = plan.method in ("PUT", "PATCH") or changes.is_upsert(plan.path)
+    out: dict[str, Any] = {"ok": True, "applied": False,
+                           "undoing": f"{change['method']} {change['path']}"}
+    if edit:
+        lost = plan.not_restorable
+        out["restores"] = _listed(
+            change, [d for d in changes.edited_differences(rt.index, change, now, before)
+             if d[0] not in lost], "now", "restored_to")
+    elif plan.method == "DELETE" and now is not None:
+        out["deletes"] = changes.presentable(now)
+    notes += plan.notes
+    if notes:
+        out["notes"] = notes
+    if plan.not_restorable:
+        out["not_restored"] = plan.not_restorable
+    if not confirm:
+        out["would_send"] = {"method": plan.method, "path": plan.path, "query": plan.query,
+                             "body": changes.presentable(plan.body)}
+        out["next"] = "Nothing was sent. Call again with confirm=true to do this."
+        return out
+
+    switch = plan.path.endswith("activationrequest")
+
+    def is_back(state: Any) -> bool:
+        if switch:
+            return state.get("IsActive") == before.get("IsActive")
+        return not changes.edited_differences(rt.index, change, state, before)
+
+    # What a second try could bring back. Not a field the undo knows it cannot.
+    lost = {name.split(".")[0].split("[")[0].split(" ")[0] for name in plan.not_restorable}
+    worth_it = now is not None and not is_back(now) and (switch or edit and any(
+        re.split(r"[.\[]", d["field"])[0] not in lost for d in out["restores"]))
+
+    def ignored(done: dict[str, Any]) -> bool:
+        """Buildium took it, and the record is as it was a moment ago."""
+        after = done.get("after")
+        if not worth_it or done["result"] != changes.DONE or after is None:
+            return False
+        if switch:
+            return not is_back(after)
+        return not changes.edited_differences(rt.index, change, now, after)
+
+    for attempt in range(1 + UNDO_RETRIES):
+        if attempt:
+            await asyncio.sleep(UNDO_RETRY_S)
+        try:
+            reply, made = await _write(rt, plan.method, plan.path, plan.query, plan.body,
+                                       upload=upload, undoes=change_id, expected=now)
+        except (BuildiumError, NotRecorded, CannotUndo) as exc:
+            if not attempt:
+                raise
+            # The try before was accepted and not made. This one may have worked
+            # without saying so, or that one after all.
+            state = await _read_state(rt, change["state_path"], change.get("after_query")
+                                      or change.get("state_query") or {})
+            if state is None or not is_back(state):
+                exc.args = (f"Buildium accepted this undo and did not make it, and then: {exc}",)
+                raise
+            worked = (getattr(exc, "change", None) or made)["id"]
+            rt.changes.finish(worked, {"result": changes.DONE, "after": state})
+            out.update(applied=True, change={"id": worked, "undo": "available"},
+                       matches_original=True)
+            return out
+        done = rt.changes.get(made["id"])
+        if not ignored(done):
+            break
+        rt.changes.finish(made["id"], {"result": changes.IGNORED})
+    else:
+        raise CannotUndo(f"Buildium accepted this {1 + UNDO_RETRIES} times and the record did "
+                         "not change. Try again later, or put it back in Buildium itself.")
+    if done["result"] != changes.DONE:
+        return {**_err(rt.client.not_json(plan.path, reply.status, plan.method)),
+                "change": {"id": made["id"], "result": done["result"]}}
+    out.update(applied=True, change=made)
+    if isinstance(reply, Response) and plan.method == "POST" and isinstance(reply.data, dict):
+        out["new_id"] = reply.data.get("Id")
+    if switch and done.get("after"):
+        out["matches_original"] = done["after"].get("IsActive") == before.get("IsActive")
+    if edit:
+        if "after_error" in done:
+            out.setdefault("notes", []).append(
+                "Buildium accepted this, but the record could not be read afterwards to check it.")
+            return out
+        # Of a PATCH too the whole record, or a field it did not name would be
+        # said to be back when it is not.
+        left = changes.edited_differences(rt.index, change, done.get("after"), before,
+                                          whole=True)
+        out["matches_original"] = not left
+        if not left and plan.not_restorable:
+            out["matches_original"] = "as far as Buildium shows; see not_restored"
+        if left:
+            out["still_different"] = _listed(change, left, "now", "original")
+    return out
+
+
+async def _state_to_undo(rt: Runtime, change: dict[str, Any]) -> tuple[Any, list[str]]:
+    """The record as it is now, having checked that the change still stands and
+    nothing has been done to it since."""
+    method, path = change["method"], change["path"]
+    look = change.get("state_path") or change.get("created_path")
+    if not look or not rt.index.resolve_path("GET", look):
+        return None, []
+    now = await _read_state(
+        rt, look, change.get("after_query") or change.get("state_query") or {})
+    before, after = change.get("before"), change.get("after")
+    done = change["result"] == changes.DONE
+
+    if method == "DELETE":
+        if now is not None:
+            raise CannotUndo("The record is there, so the delete never took effect or has "
+                             "been reversed already.")
+        return None, []
+    if now is None and (after is not None or before is not None):
+        raise CannotUndo("The record is no longer there.")
+    if change.get("undone_by") and ("after" not in change or changes.edited_differences(
+            rt.index, change, after, now)):
+        raise CannotUndo(_undone(change))  # else Buildium took the undo and ignored it
+    if change.get("state_path") and not changes.edited_differences(
+            rt.index, change, before, now):
+        hidden = changes.hidden_fields(rt.index, change)
+        if hidden and done:
+            raise CannotUndo("Everything Buildium shows is as it was before this change, so there "
+                             f"is nothing to put back. It does not show {', '.join(hidden)} in "
+                             "full, which the change may have altered.")
+        raise CannotUndo("The record is as it was before this change, so the change never took "
+                         "effect or has been reversed already.")
+    if path.endswith("activationrequest"):
+        return now, []  # only whether it is active is being put back
+    if not done or "after" not in change:
+        notes = ["What this change left behind was not recorded, so it cannot be told "
+                 "apart from later edits. Check that nothing listed here is somebody "
+                 "else's work."]
+        theirs = changes.strangers(rt.index, change, now)
+        if theirs:
+            notes.append(f"{', '.join(theirs)}: neither what was there before nor what this "
+                         "change sent, so probably somebody else's.")
+        return now, notes
+    _refuse_if_changed(changes.edited_differences(rt.index, change, after, now)
+                       if change.get("state_path") else
+                       changes.created_differences(rt.index, change, after, now),
+                       by=_later_change(rt, change))
+    return now, []
+
+
+async def _find_upload(rt: Runtime, folder: str, name: str) -> str:
+    """The address of an uploaded file. Buildium answers an upload with the name
+    it stores the file under, not with an ID."""
+    rows = await _read_state(rt, folder, {})
+    for row in rows if isinstance(rows, list) else []:
+        if name and row.get("PhysicalFileName") == name:
+            return f"{folder}/{row['Id']}"
+    raise CannotUndo("The uploaded file is not listed there. Buildium can take several "
+                     "minutes to list an upload, so try again later. Otherwise it has been "
+                     "deleted already.")
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +1069,8 @@ def _upload_refusal(source: Path) -> str | None:
     # Compared as files, not as strings: on macOS another case, or a path
     # through /System/Volumes/Data, names the same file and resolves unchanged.
     config = get_runtime().config
-    for own in (*paths.env_file_candidates(), config.run_log, config.artifact_log):
+    for own in (*paths.env_file_candidates(), config.run_log, config.artifact_log,
+                config.change_log):
         if own is not None and _same_file(resolved, own):
             return "it is one of this server's own .env or log files"
     for folder in (paths.config_dir(), paths.state_dir()):
@@ -583,10 +1162,14 @@ async def upload_file(
         return {"ok": False, "error": f"Could not read {source}: {exc}"}
 
     try:
-        result = await rt.client.upload_file(upload_path, metadata, payload, source.name)
-    except BuildiumError as exc:
+        async with rt.changes.lock(upload_path):
+            result, change = await _write(rt, "POST", upload_path, {}, metadata,
+                                          upload=(payload, source.name))
+    except (BuildiumError, NotRecorded) as exc:
         return _err(exc)
-    return {"ok": True, **result, "title": metadata.get("Title"),
+    return {"ok": True, **result, "title": metadata.get("Title"), "change": change,
+            "note": "Buildium lists a new file after anything from seconds to several minutes. "
+                    "Do not upload it again because it is not there yet.",
             **({"not_sent": not_sent} if not_sent else {})}
 
 

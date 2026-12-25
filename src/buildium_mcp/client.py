@@ -116,9 +116,15 @@ class ReadOnlyTransportGuard(httpx.AsyncBaseTransport):
 class BuildiumError(RuntimeError):
     """An API error already translated into something actionable."""
 
-    def __init__(self, message: str, *, status: int | None = None):
+    physical_file_name: str | None = None
+    # What to tell the caller about the change log entry of a failed write.
+    change: dict[str, Any] | None = None
+
+    def __init__(self, message: str, *, status: int | None = None, uncertain: bool = False):
         super().__init__(message)
         self.status = status
+        # The request may have been acted on, although no proper answer came.
+        self.uncertain = uncertain or (status is not None and not 400 <= status < 500)
 
 
 @dataclass
@@ -278,6 +284,12 @@ class BuildiumClient:
                 status=None,
             )
 
+        # The spec shows an object. Buildium refuses one, and takes a list of
+        # operations; found in the sandbox.
+        if method == "PATCH" and isinstance(body, dict):
+            body = [{"op": "replace", "path": "/" + str(k).replace("~", "~0").replace("/", "~1"),
+                     "value": v} for k, v in body.items()]
+
         params = {k: v for k, v in (query or {}).items() if v is not None}
         attempt = 0
 
@@ -302,12 +314,12 @@ class BuildiumClient:
                 )
                 # The type, because a timeout has no text of its own.
                 reason = f"{type(exc).__name__} {self.scrub(str(exc))}".strip()
-                after = (" It was not sent." if isinstance(
-                    exc, (httpx.ConnectError, httpx.ConnectTimeout))
-                    else _outcome_unknown(method, path))
+                sent = not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                after = _outcome_unknown(method, path) if sent else " It was not sent."
                 raise BuildiumError(
                     f"Network error calling {method} {path}: {reason}. Check "
-                    f"connectivity and that the base URL is reachable.{after}"
+                    f"connectivity and that the base URL is reachable.{after}",
+                    uncertain=sent,
                 ) from exc
 
             elapsed_ms = round((time.monotonic() - started) * 1000)
@@ -481,7 +493,8 @@ class BuildiumClient:
             raise BuildiumError(f"Buildium returned an unusable {purpose} URL.")
 
     async def _transfer(
-        self, method: str, url: str, purpose: str, request_path: str, **kwargs: Any,
+        self, method: str, url: str, purpose: str, request_path: str, *,
+        sent: int | None = None, **kwargs: Any,
     ) -> httpx.Response:
         """Exchange bytes with the storage host behind a signed URL.
 
@@ -509,10 +522,11 @@ class BuildiumClient:
             )
             raise BuildiumError(
                 f"The {purpose} failed on the way to the storage host "
-                f"({type(exc).__name__}). {retry}"
+                f"({type(exc).__name__}). {retry}",
+                uncertain=True,
             ) from exc
         self._audit({**audit, "status": resp.status_code,
-                     "bytes": len(kwargs.get("content", resp.content))})
+                     "bytes": len(resp.content) if sent is None else sent})
         return resp
 
     async def upload_file(
@@ -525,24 +539,39 @@ class BuildiumClient:
         """Run both halves of an upload. Returns the ticket plus the storage
         response status, so a caller can prove the bytes actually landed."""
         request_path = _confined(request_path, is_upload_request_path, "upload")
-        ticket = await self.request("POST", request_path, body=metadata)
+        try:
+            ticket = await self.request("POST", request_path, body=metadata)
+        except BuildiumError as exc:
+            exc.uncertain = False  # it only asks where to send the file
+            raise
         data = ticket.data if isinstance(ticket.data, dict) else {}
-        upload_url = data.get("UploadUrl")
+        upload_url = data.get("UploadUrl") or data.get("BucketUrl")
         if not upload_url:
             raise BuildiumError(
                 f"POST {request_path} returned no UploadUrl, so there is nowhere "
-                f"to send the bytes. Response keys: {sorted(data)}",
-                status=ticket.status,
+                f"to send the bytes, and nothing was uploaded. Response keys: {sorted(data)}",
             )
-        signed_headers = {k: str(v) for k, v in (data.get("Headers") or {}).items()}
-        resp = await self._transfer("PUT", upload_url, "upload", request_path,
-                                    content=file_bytes, headers=signed_headers)
+        if data.get("UploadUrl"):
+            sending: dict[str, Any] = {
+                "content": file_bytes,
+                "headers": {k: str(v) for k, v in (data.get("Headers") or {}).items()}}
+        else:
+            # A check's file goes by the older S3 form, fields first, file last.
+            sending = {"data": {k: str(v) for k, v in (data.get("FormData") or {}).items()},
+                       "files": {"file": (file_name, file_bytes)}}
+        try:
+            resp = await self._transfer("PUT" if data.get("UploadUrl") else "POST", upload_url,
+                                        "upload", request_path, sent=len(file_bytes), **sending)
+        except BuildiumError as exc:
+            # The only way to look for the file later.
+            exc.physical_file_name = data.get("PhysicalFileName")
+            raise
         # 3xx too: a PUT is not redirected, so the bytes landed nowhere.
         if resp.status_code >= 300:
             # Only the code: the rest of an S3 error quotes the access key and
             # what was signed.
             code = re.search(r"<Code>([A-Za-z0-9]{1,64})</Code>", resp.text)
-            raise BuildiumError(
+            error = BuildiumError(
                 f"Buildium accepted the upload request but the storage host "
                 f"rejected the bytes with HTTP {resp.status_code}. "
                 "SignatureDoesNotMatch here means the signed headers were not "
@@ -551,6 +580,8 @@ class BuildiumClient:
                 + (f" The host's code was {code[1]}." if code else ""),
                 status=resp.status_code,
             )
+            error.physical_file_name = data.get("PhysicalFileName")
+            raise error
         return {
             "physical_file_name": data.get("PhysicalFileName"),
             "storage_status": resp.status_code,
@@ -651,7 +682,8 @@ class BuildiumClient:
 def _outcome_unknown(method: str, path: str) -> str:
     """What to say after a write that got no proper answer. Repeated blindly, a
     charge that did go through is posted twice."""
-    if method in SAFE_METHODS or is_download_request_path(path):
+    if (method in SAFE_METHODS or is_download_request_path(path)
+            or is_upload_request_path(path)):
         return ""
     return " It may have gone through: check before sending it again."
 

@@ -127,6 +127,49 @@ accumulates test records permanently. That is why `exclude_fixtures` exists on
 every list tool, and why list responses report `fixture_count` when any are
 present — a count is never silently wrong, but it may need the flag.
 
+## Not everything can be undone
+
+- **Most creates.** Buildium's API can delete 14 kinds of thing, and leases, tenants,
+  properties, vendors, bills, charges and payments are not among them. Remove or reverse
+  those in Buildium itself.
+- **Anything that went out.** Emails, announcements, and the message of a task update,
+  which an undo does not send again.
+- **Edits to journal entries, and to an application's payments.** Buildium shows a journal
+  entry as a ledger transaction, which does not say which side was the debit. The old
+  values are in the change log, to put back by hand.
+- **What Buildium does not show.** A tax ID comes back masked, and an owner's date of
+  birth not at all. An undo leaves these out, or as the edit set them, and says so. If
+  one is required, there is no undo.
+- **What hung on a deleted record.** It comes back under a new ID. Links to the old one,
+  and the values entered in a deleted custom field, do not.
+- **A change made elsewhere.** The log has only what this server did.
+
+- **A change that never got a proper answer.** It is recorded as `unknown`, without what
+  it left behind, so its undo cannot tell later edits apart and is not refused for them.
+  The preview says so, and names the values that look like somebody else's.
+- **Clearing and unclearing bank transactions.** Which of them already were so before is
+  not known, so an undo changes them all.
+
+## Buildium sometimes drops an edit
+
+In a sandbox, an edit that came within a second or so of another to the same record was
+now and then answered with a 200 and not made: one in ten, in one test. The result of
+an edit has a `warning` when the record reads the same afterwards. An undo is sent up to
+twice more.
+
+## An upload takes a while to appear
+
+Buildium lists a new file after anything from two seconds to several minutes. Until
+then it cannot be found, downloaded or undone.
+
+## An undo is not a lock
+
+An undo reads the record just before writing. A change made in Buildium in the moment
+between the two is overwritten. It is in the undo's own `before`.
+
+On Windows two servers sharing one log are not kept from undoing the same change at
+the same time.
+
 ## The audit log grows without bound
 
 `run.log` gets one JSON line per request and is never rotated. It records

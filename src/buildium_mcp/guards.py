@@ -76,7 +76,7 @@ class FixtureTracker:
             "ts": datetime.now(timezone.utc).isoformat(),
             "collection": coll,
             "id": str(record_id),
-            "name": _extract_name(payload),
+            "name": extract_name(payload),
         }
         if self.config.artifact_log is None:
             return
@@ -174,8 +174,8 @@ def _collect_names(payload: Any) -> tuple[list[tuple[str, Any]], bool]:
     return found, truncated
 
 
-def _extract_name(payload: Any) -> str | None:
-    """The single best label for `payload`, for the artifact log."""
+def extract_name(payload: Any) -> str | None:
+    """The single best label for `payload`, for the logs."""
     names, _ = _collect_names(payload)
     return str(names[0][1]) if names else None
 

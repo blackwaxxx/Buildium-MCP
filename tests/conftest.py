@@ -33,6 +33,7 @@ _CONFIG_VARS = (
     "BUILDIUM_STATE_DIR",
     "BUILDIUM_RUN_LOG",
     "BUILDIUM_ARTIFACT_LOG",
+    "BUILDIUM_CHANGE_LOG",
 )
 
 
@@ -52,6 +53,10 @@ def _isolated_config(monkeypatch, tmp_path):
     # Deferred startup memoizes both success and failure; without this a test
     # that configures a broken server would poison every test after it.
     from buildium_mcp import runtime
+
+    from buildium_mcp import server
+
+    monkeypatch.setattr(server, "UNDO_RETRY_S", 0)
 
     runtime.reset()
     yield

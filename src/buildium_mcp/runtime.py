@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import paths
+from .changes import ChangeLog
 from .client import BuildiumClient
 from .config import (
     MODE_ENV_VAR,
@@ -72,6 +73,7 @@ class Runtime:
     index: SpecIndex
     client: BuildiumClient
     tracker: FixtureTracker
+    changes: ChangeLog
 
 
 _index: SpecIndex | None = None
@@ -176,6 +178,7 @@ def get_runtime() -> Runtime:
             index=index,
             client=client,
             tracker=FixtureTracker(config),
+            changes=ChangeLog(config, client.scrub),
         )
         return _runtime
     except StartupError as exc:
@@ -231,6 +234,8 @@ class StartupStatus:
     write_mode: str
     writes_allowed: bool
     download_requests_allowed: bool
+    change_log: str | None = None
+    change_log_disabled_reason: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -245,6 +250,8 @@ class StartupStatus:
             "operations_indexed": self.operations,
             "audit_log": self.run_log,
             "audit_log_disabled_reason": self.log_dir_error,
+            "change_log": self.change_log,
+            "change_log_disabled_reason": self.change_log_disabled_reason,
             "env_files_loaded": list(self.env_files_loaded),
             "env_files_searched": [str(p) for p in paths.env_file_candidates()],
             "checks": self.checks,
@@ -296,6 +303,12 @@ def startup_status() -> StartupStatus:
 
     run_log, _artifact, log_dir_error = paths.resolve_log_paths()
     checks["audit_log"] = log_dir_error or "ok"
+    change_log, change_log_error = paths.resolve_change_log()
+    if change_log is None and change_log_error is None:
+        change_log_error = "disabled by BUILDIUM_CHANGE_LOG: changes cannot be undone"
+    checks["change_log"] = change_log_error or "ok"
+    change_status = {"change_log": str(change_log) if change_log else None,
+                     "change_log_disabled_reason": change_log_error}
 
     try:
         runtime = get_runtime()
@@ -310,6 +323,7 @@ def startup_status() -> StartupStatus:
             log_dir_error=log_dir_error, env_files_loaded=env_files,
             write_mode=write_mode(), writes_allowed=mode.writes_allowed,
             download_requests_allowed=mode.download_requests_allowed,
+            **change_status,
         )
 
     config = runtime.config
@@ -324,4 +338,5 @@ def startup_status() -> StartupStatus:
         env_files_loaded=config.env_files_loaded,
         write_mode=config.write_mode, writes_allowed=config.writes_allowed,
         download_requests_allowed=config.download_requests_allowed,
+        **change_status,
     )

@@ -81,6 +81,7 @@ async def test_a_list_returned_by_a_write_is_not_a_page(production_open):
     runtime.get_runtime().client._client._transport = httpx.MockTransport(
         lambda r: httpx.Response(200, json=[{"Id": 1}]))
     result = await server.call_endpoint("PUT", "/v1/rentals/5/vendors", body={})
+    assert result.pop("change")
     assert result == {"ok": True, "status": 200, "data": [{"Id": 1}]}
 
 

@@ -1,7 +1,7 @@
 # buildium-mcp
 
 An MCP server for the [Buildium](https://www.buildium.com/) Open API. All **462
-operations** across 42 resource areas, exposed through **20 tools**.
+operations** across 42 resource areas, exposed through **22 tools**.
 
 Sandbox by default. Reaching production takes two deliberate settings, and the
 read-only modes block writes in the transport rather than by policy.
@@ -18,7 +18,7 @@ writes carries its own stated reason.
 > "Buildium" is a trademark of its owner. See [NOTICE](NOTICE) for the
 > provenance of the bundled OpenAPI document.
 
-## Why 20 tools and not 462
+## Why 22 tools and not 462
 
 The Buildium spec is 298 paths, 462 operations, 519 schemas. One-tool-per-operation
 is the obvious approach and it fails at this size — the tool list alone burns tens
@@ -141,12 +141,19 @@ uv venv --python 3.11 && uv pip install -e ".[dev]"
 | `.env` | platform config dir | `BUILDIUM_ENV_FILE`, `BUILDIUM_CONFIG_DIR` |
 | `run.log` (request audit) | platform state dir | `BUILDIUM_RUN_LOG`, `BUILDIUM_STATE_DIR` |
 | `created-records.log` | platform state dir | `BUILDIUM_ARTIFACT_LOG` |
+| `changes.log` (what each write replaced) | platform state dir | `BUILDIUM_CHANGE_LOG` |
+| copies of deleted files | `deleted-files` in the state dir | `BUILDIUM_STATE_DIR` |
 | downloaded files | `~/Downloads/Buildium` | `BUILDIUM_DOWNLOAD_DIR` |
 
 The logs and downloads are created readable by you only (`0600`). Set either
 log variable to `off` to disable it. If the state directory is not
 writable the server still runs; `buildium_health` reports `audit_log: null`
 with the reason rather than pretending to log.
+
+`changes.log` is the exception: without it a change could not be undone, so if it
+cannot be written, changes are refused. `BUILDIUM_CHANGE_LOG=off` turns it off and
+allows them. It holds whole records, bank account numbers included; see
+[SECURITY.md](SECURITY.md#what-is-kept-on-this-machine).
 
 ## Run
 
@@ -219,6 +226,36 @@ check" must not resolve to "looked fine".
 Every request goes to `run.log`; every created record ID goes to
 `created-records.log`. Credentials are never written to either.
 
+## Undoing a change
+
+Before each write the server reads the record and stores it, with the write it is
+about to send, in `changes.log`. If either fails, the write is not sent. So there
+are three requests for an edit rather than one, and an API key that may write a
+kind of record must be able to read it too.
+
+- `buildium_list_changes` lists what this server has changed, in this session or
+  an earlier one, and shows a record before and after.
+- `buildium_undo_change` puts back what a change replaced. It shows what it would
+  do first, and does it with `confirm=true`.
+
+| To undo | It |
+|---|---|
+| an edit | writes the old values back |
+| a delete | creates the record again, under a new ID; a file is uploaded again from a copy kept for this |
+| a create | deletes the record, for the few kinds Buildium can delete |
+| inactivating or reactivating | does the opposite |
+
+An undo is refused if the record has been changed since in anything the undo would
+write, because it would discard that too, or if the change was made with another client ID or on the other host.
+It obeys `BUILDIUM_WRITE_MODE` like any write, and can itself be undone.
+
+**Most creates cannot be undone.** Buildium has 119 `POST` operations and 14
+`DELETE`s: there is none for a lease, a tenant, a property, a vendor, a bill, a
+charge or a payment. Nor can a message be unsent. The result of a write says at
+once, under `change`, whether it can be undone and which fields would not come
+back. [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md#not-everything-can-be-undone) has
+the rest.
+
 ## Deployment mode
 
 `BUILDIUM_DEPLOYMENT_MODE` — default `sandbox`:
@@ -275,6 +312,7 @@ Verify the guarantee yourself — runs against the sandbox, writes nothing:
 ```bash
 pytest                                 # offline, no credentials
 .venv/bin/python tests/stdio_check.py               # live sandbox
+.venv/bin/python tests/undo_live.py                 # live sandbox: edit, undo, compare
 ```
 
 The unit suite covers spec indexing, path resolution, response
@@ -305,6 +343,8 @@ others, and bare names like `health` would collide.
 **Gateway** — `buildium_health`, `buildium_list_tags`, `buildium_search_endpoints`,
 `buildium_describe_endpoint`, `buildium_describe_schema`, `buildium_get`,
 `buildium_call_endpoint`, `buildium_created_fixtures`
+
+**Changes** — `buildium_list_changes`, `buildium_undo_change`
 
 **Files** — `buildium_upload_file`, `buildium_download_file`
 

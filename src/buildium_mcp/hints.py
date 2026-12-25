@@ -61,6 +61,12 @@ LEASE_DATES_NOTE = (
 )
 
 
+PATCH_NOTE = (
+    "Give only the fields to change, as an object. It is sent as the JSON Patch that "
+    "Buildium takes; the object the schema shows is refused by Buildium itself."
+)
+
+
 def query_note(method: str, path: str, query: dict[str, Any]) -> str | None:
     """What this particular query means, where that is not what it looks like.
 
@@ -83,6 +89,8 @@ def date_range_advice(days: int) -> str:
 
 def notes_for(method: str, path: str) -> list[str]:
     """What to know before calling this endpoint. `path` is the spec's template."""
+    if method.upper() == "PATCH":
+        return [PATCH_NOTE]
     if method.upper() != "GET":
         return []
     notes = []

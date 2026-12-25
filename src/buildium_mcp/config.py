@@ -248,6 +248,10 @@ class Config:
     mode_source: str = "default"
     log_dir_error: str | None = None
     env_files_loaded: tuple[str, ...] = ()
+    # Both None means it was turned off on purpose. With a problem and no path,
+    # writes are refused.
+    change_log: Path | None = None
+    change_log_error: str | None = None
     write_mode: str = field(default_factory=lambda: write_mode())
 
     @property
@@ -450,6 +454,7 @@ def load_config(env_files_loaded: list[str] | None = None) -> Config:
         raise ConfigError(f"OpenAPI spec not found at {spec_path}")
 
     run_log, artifact_log, log_dir_error = paths.resolve_log_paths()
+    change_log, change_log_error = paths.resolve_change_log()
 
     return Config(
         base_url=base_url,
@@ -463,4 +468,6 @@ def load_config(env_files_loaded: list[str] | None = None) -> Config:
         mode_source=mode_source,
         log_dir_error=log_dir_error,
         env_files_loaded=tuple(env_files_loaded),
+        change_log=change_log,
+        change_log_error=change_log_error,
     )
